@@ -12,9 +12,13 @@ pub struct Manifest {
     pub stage: Option<String>,
     #[serde(default)]
     pub mission: Option<String>,
-    /// pinned ggml-org/llama.cpp release tag (upstream builds run the model + MTP)
+    /// pinned llama.cpp release tag (upstream builds run the model + MTP)
     #[serde(default)]
     pub llama_cpp: String,
+    /// GitHub repo the llama.cpp release comes from (default ggml-org/llama.cpp). A looped model (`loop` set) needs a build
+    /// with the loop runtime, e.g. `chadstthomas-svg/llama.cpp`; same asset names as upstream releases.
+    #[serde(default)]
+    pub llama_repo: Option<String>,
     /// GGUF files, best quality first; terrabeam takes the best one that fits the hardware
     #[serde(default)]
     pub quants: Vec<Quant>,

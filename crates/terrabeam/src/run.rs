@@ -20,6 +20,17 @@ const EMBED_FILES: &[&str] = &["0_StaticEmbedding/tokenizer.json", "0_StaticEmbe
 const CE_REPO: (&str, &str) = ("cross-encoder/ms-marco-MiniLM-L6-v2", "233902d25c440f23af6f7d6e94d2946bac0bee0a");
 const CE_FILES: &[&str] = &["config.json", "tokenizer.json", "onnx/model.onnx"];
 const DEFAULT_LLAMA_TAG: &str = "b12078";
+const DEFAULT_LLAMA_REPO: &str = "ggml-org/llama.cpp";
+/// Tablinum-Loop hierarchical table router (TBLR v1, 34 Tablinum-3 tables x 8 centroids x 256-d), pinned revision
+const ROUTER_REPO: (&str, &str) = ("tablinum/tablinum-loop", "3f51d9686bd123b7de8143c95c084e586ce3ae39");
+const ROUTER_FILE: &str = "domain_router.bin";
+
+/// (repo, tag) of the llama.cpp build a manifest asks for.
+fn llama_src(m: &Manifest) -> (String, String) {
+    let repo = m.llama_repo.clone().filter(|r| !r.is_empty()).unwrap_or_else(|| DEFAULT_LLAMA_REPO.into());
+    let tag = if m.llama_cpp.is_empty() { DEFAULT_LLAMA_TAG.to_string() } else { m.llama_cpp.clone() };
+    (repo, tag)
+}
 
 /// Engram + memory options shared by run, proxy and mcp.
 #[derive(clap::Args, Clone, Debug)]
@@ -42,10 +53,14 @@ pub struct LibArgs {
     /// passages per question
     #[arg(long)]
     pub k: Option<usize>,
-    /// first-stage candidates: "global" (best vector hits pooled across tables + each table's top BM25 hit) or "split"
-    /// (0.2.x: the budget divided evenly between tables, which starves large libraries)
-    #[arg(long, default_value = "global", value_parser = ["global", "split"])]
+    /// first-stage candidates: "global" (best vector hits pooled across tables + each table's top BM25 hit), "split"
+    /// (0.2.x: the budget divided evenly between tables, which starves large libraries) or "hierarchical" (experimental
+    /// Tablinum-Loop: a centroid router picks --top-tables tables first, then global pooling inside them)
+    #[arg(long, default_value = "global", value_parser = ["global", "split", "hierarchical"])]
     pub pool: String,
+    /// tables routed per question with --pool hierarchical
+    #[arg(long, default_value_t = 5)]
+    pub top_tables: usize,
     /// persistent memory: off, session (this conversation) or long-term (every conversation of the user)
     #[arg(long, value_enum, default_value = "off")]
     pub memory: memory::Mode,
@@ -221,6 +236,8 @@ pub async fn load_library(c: &reqwest::Client, home: &Path, lib: &LibArgs, spec:
     let t0 = Instant::now();
     let ts = tables.clone();
     let pool = lib.pool.clone();
+    let top_tables = lib.top_tables;
+    let router = if pool == "hierarchical" { Some(fetch_aux_dataset(c, home, ROUTER_REPO, &[ROUTER_FILE]).await?.join(ROUTER_FILE)) } else { None };
     let e = tokio::task::spawn_blocking(move || -> Result<engram::Engram> {
         let names: Vec<&str> = ts.iter().map(|s| s.as_str()).collect();
         let mut e = engram::Engram::open(&root, &names, &emb.join("0_StaticEmbedding"), nprobe, ncand)?;
@@ -229,6 +246,12 @@ pub async fn load_library(c: &reqwest::Client, home: &Path, lib: &LibArgs, spec:
         e.confident_at = 0.85;
         if pool == "split" {
             e.pool = engram::Pool::Split;
+        }
+        if let Some(rp) = router {
+            let tr = engram::router::TableRouter::open(&rp)?;
+            eprintln!("terrabeam: hierarchical routing over {} router tables, top {top_tables} per question (experimental)", tr.tables.len());
+            e = e.with_router(tr);
+            e.pool = engram::Pool::hierarchical(ncand, top_tables);
         }
         Ok(e)
     })
@@ -324,7 +347,7 @@ pub async fn run(a: RunArgs) -> Result<()> {
             m.name, q.name, q.file, q.bytes as f64 / 1e9,
             if m.mtp.is_some() && !a.no_mtp && !matches!(h.accel, hw::Accel::Cpu) { " + MTP draft" } else { "" },
             m.quants.iter().map(|x| format!("{}{}", x.name, if x.auto { "" } else { "*" })).collect::<Vec<_>>().join(", "),
-            if m.llama_cpp.is_empty() { DEFAULT_LLAMA_TAG } else { &m.llama_cpp }, hw::llama_assets(&h, if m.llama_cpp.is_empty() { DEFAULT_LLAMA_TAG } else { &m.llama_cpp }).join(" + "),
+            { let (r, t) = llama_src(&m); format!("{r}@{t}") }, hw::llama_assets(&h, &llama_src(&m).1).join(" + "),
             if a.lib.no_engram { "off".to_string() } else { format!("pack {} , {:?} format, k {}", a.lib.pack.clone().unwrap_or(spec.default_pack.clone()), format, k) },
             a.lib.memory);
         let (tool, keep) = harness_choice(&a.harness, adapter_harness.as_ref().or(m.harness.as_ref()), true);
@@ -343,7 +366,14 @@ pub async fn run(a: RunArgs) -> Result<()> {
     };
     let server = match &a.llama_server {
         Some(p) => p.clone(),
-        None => ensure_llama(&c, &home, &h, if m.llama_cpp.is_empty() { DEFAULT_LLAMA_TAG } else { &m.llama_cpp }).await?,
+        None => {
+            let (repo, tag) = llama_src(&m);
+            if m.loop_cfg.is_some() && repo == DEFAULT_LLAMA_REPO {
+                eprintln!("terrabeam: warning: {} declares a looped band but its manifest pins upstream llama.cpp; the loop needs a \
+                           build with the loop runtime (set llama_repo in tablinum.json, or pass --llama-server)", m.name);
+            }
+            ensure_llama(&c, &home, &h, &repo, &tag).await?
+        }
     };
     let spec = m.engram.clone().unwrap_or_default();
     let lib = load_library(&c, &home, &a.lib, &spec).await?;
@@ -498,7 +528,7 @@ async fn resolve_model(c: &reqwest::Client, home: &Path, a: &RunArgs) -> Result<
 fn generic_manifest(name: &str, quants: Vec<Quant>) -> Manifest {
     Manifest {
         schema: 1, name: name.to_string(), stage: None, mission: None,
-        llama_cpp: DEFAULT_LLAMA_TAG.into(), quants, mtp: None, context: 32768,
+        llama_cpp: DEFAULT_LLAMA_TAG.into(), llama_repo: None, quants, mtp: None, context: 32768,
         sampling: Default::default(), // llama-server uses the model's own recommended sampling from the GGUF when present
         loop_cfg: None,
         formats: Default::default(),
@@ -540,15 +570,16 @@ fn pick_quant<'a>(m: &'a Manifest, h: &hw::Hw) -> &'a Quant {
     m.quants.iter().filter(|q| q.auto).find(|q| in_ram(q.bytes)).unwrap_or_else(|| m.quants.last().expect("no quants"))
 }
 
-async fn ensure_llama(c: &reqwest::Client, home: &Path, h: &hw::Hw, tag: &str) -> Result<PathBuf> {
+async fn ensure_llama(c: &reqwest::Client, home: &Path, h: &hw::Hw, repo: &str, tag: &str) -> Result<PathBuf> {
     let assets = hw::llama_assets(h, tag);
-    let dir = home.join("llama.cpp").join(assets[0].trim_end_matches(".tar.gz").trim_end_matches(".zip"));
+    let base = if repo == DEFAULT_LLAMA_REPO { home.join("llama.cpp") } else { home.join("llama.cpp").join(repo.replace('/', "--")) };
+    let dir = base.join(assets[0].trim_end_matches(".tar.gz").trim_end_matches(".zip"));
     let exe = dir.join(if h.os == "windows" { "llama-server.exe" } else { "llama-server" });
     if exe.exists() {
         return Ok(exe);
     }
-    eprintln!("terrabeam: fetching llama.cpp {tag} ({})", assets.join(" + "));
-    let api = format!("https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/{tag}");
+    eprintln!("terrabeam: fetching llama.cpp {repo}@{tag} ({})", assets.join(" + "));
+    let api = format!("https://api.github.com/repos/{repo}/releases/tags/{tag}");
     let digests: HashMap<String, (u64, Option<String>)> = match c.get(&api).send().await.and_then(|r| r.error_for_status()) {
         Ok(r) => r.json::<Value>().await.ok().and_then(|v| v["assets"].as_array().cloned()).unwrap_or_default().iter()
             .map(|x| (x["name"].as_str().unwrap_or_default().to_string(), (x["size"].as_u64().unwrap_or(0), x["digest"].as_str().map(String::from))))
@@ -556,7 +587,7 @@ async fn ensure_llama(c: &reqwest::Client, home: &Path, h: &hw::Hw, tag: &str) -
         Err(_) => HashMap::new(),
     };
     for asset in &assets {
-        let url = format!("https://github.com/ggml-org/llama.cpp/releases/download/{tag}/{asset}");
+        let url = format!("https://github.com/{repo}/releases/download/{tag}/{asset}");
         let (size, dig) = digests.get(asset).cloned().map(|(s, d)| (Some(s).filter(|s| *s > 0), d)).unwrap_or((None, None));
         let arc = fetch::download(c, &url, &home.join("downloads").join(asset), size, dig.as_deref()).await?;
         fetch::extract(&arc, &dir)?;
@@ -573,6 +604,15 @@ async fn ensure_llama(c: &reqwest::Client, home: &Path, h: &hw::Hw, tag: &str) -
     }
     anyhow::ensure!(exe.exists(), "llama-server not found in {}", dir.display());
     Ok(exe)
+}
+
+/// Like fetch_aux, for files in a Hugging Face dataset repo.
+pub async fn fetch_aux_dataset(c: &reqwest::Client, home: &Path, (repo, rev): (&str, &str), files: &[&str]) -> Result<PathBuf> {
+    let dir = home.join("aux").join(repo.replace('/', "--")).join(rev);
+    for f in files {
+        fetch::download(c, &fetch::hf_url(repo, true, rev, f), &dir.join(f), None, None).await?;
+    }
+    Ok(dir)
 }
 
 pub async fn fetch_aux(c: &reqwest::Client, home: &Path, (repo, rev): (&str, &str), files: &[&str]) -> Result<PathBuf> {
@@ -600,6 +640,17 @@ pub async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn llama_source_defaults_and_loop_override() {
+        let m = generic_manifest("x", vec![]);
+        assert_eq!(llama_src(&m), (DEFAULT_LLAMA_REPO.to_string(), DEFAULT_LLAMA_TAG.to_string()));
+        let looped: Manifest = serde_json::from_str(
+            r#"{"schema":2,"name":"mb2","llama_cpp":"mbloop-b1","llama_repo":"chadstthomas-svg/llama.cpp",
+                "loop":{"band":[12,20],"passes":2,"reenter":true}}"#).unwrap();
+        assert_eq!(llama_src(&looped), ("chadstthomas-svg/llama.cpp".to_string(), "mbloop-b1".to_string()));
+        assert!(looped.loop_cfg.is_some());
+    }
 
     #[test]
     fn reads_quant_names_from_file_names() {
