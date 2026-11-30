@@ -126,6 +126,27 @@ pub fn llama_assets(hw: &Hw, tag: &str) -> Vec<String> {
     }
 }
 
+/// Fallback asset sets, in order, for releases that do not carry this machine's exact build (e.g. a fork with fewer
+/// targets): CUDA 12.8 (runs on newer drivers), then the plain CPU build.
+pub fn llama_asset_fallbacks(hw: &Hw, tag: &str) -> Vec<Vec<String>> {
+    let cpu = |os: &str, arch: &str| -> Vec<String> {
+        match (os, arch) {
+            ("linux", "aarch64") => vec![format!("llama-{tag}-bin-ubuntu-arm64.tar.gz")],
+            ("windows", _) => vec![format!("llama-{tag}-bin-win-cpu-x64.zip")],
+            _ => vec![format!("llama-{tag}-bin-ubuntu-x64.tar.gz")],
+        }
+    };
+    match (hw.os, hw.arch, &hw.accel) {
+        ("linux", "x86_64", Accel::Cuda { .. }) => vec![
+            vec![format!("llama-{tag}-bin-ubuntu-cuda-12.8-x64.tar.gz"), format!("cudart-llama-{tag}-bin-ubuntu-cuda-12.8-x64.tar.gz")],
+            cpu("linux", "x86_64"),
+        ],
+        ("linux", a, _) => vec![cpu("linux", a)],
+        ("windows", _, _) => vec![cpu("windows", "x86_64")],
+        _ => vec![],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,5 +163,15 @@ mod tests {
         assert_eq!(llama_assets(&hw("macos", "aarch64", Accel::Metal), t), vec!["llama-b12078-bin-macos-arm64.tar.gz"]);
         assert_eq!(llama_assets(&hw("windows", "x86_64", Accel::Cuda { cuda: (12, 6) }), t)[1], "cudart-llama-bin-win-cuda-12.4-x64.zip");
         assert_eq!(llama_assets(&hw("linux", "x86_64", Accel::Cpu), t), vec!["llama-b12078-bin-ubuntu-x64.tar.gz"]);
+    }
+
+    #[test]
+    fn falls_back_to_cuda_12_8_then_cpu() {
+        let t = "mbloop-b1";
+        let fb = llama_asset_fallbacks(&hw("linux", "x86_64", Accel::Cuda { cuda: (13, 5) }), t);
+        assert_eq!(fb[0][0], "llama-mbloop-b1-bin-ubuntu-cuda-12.8-x64.tar.gz");
+        assert_eq!(fb[1], vec!["llama-mbloop-b1-bin-ubuntu-x64.tar.gz"]);
+        assert_eq!(llama_asset_fallbacks(&hw("windows", "x86_64", Accel::Vulkan), t), vec![vec!["llama-mbloop-b1-bin-win-cpu-x64.zip".to_string()]]);
+        assert!(llama_asset_fallbacks(&hw("macos", "aarch64", Accel::Metal), t).is_empty());
     }
 }

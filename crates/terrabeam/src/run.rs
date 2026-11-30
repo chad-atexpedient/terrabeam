@@ -571,14 +571,17 @@ fn pick_quant<'a>(m: &'a Manifest, h: &hw::Hw) -> &'a Quant {
 }
 
 async fn ensure_llama(c: &reqwest::Client, home: &Path, h: &hw::Hw, repo: &str, tag: &str) -> Result<PathBuf> {
-    let assets = hw::llama_assets(h, tag);
+    let mut assets = hw::llama_assets(h, tag);
     let base = if repo == DEFAULT_LLAMA_REPO { home.join("llama.cpp") } else { home.join("llama.cpp").join(repo.replace('/', "--")) };
-    let dir = base.join(assets[0].trim_end_matches(".tar.gz").trim_end_matches(".zip"));
-    let exe = dir.join(if h.os == "windows" { "llama-server.exe" } else { "llama-server" });
+    let exe_in = |a: &[String]| -> (PathBuf, PathBuf) {
+        let dir = base.join(a[0].trim_end_matches(".tar.gz").trim_end_matches(".zip"));
+        let exe = dir.join(if h.os == "windows" { "llama-server.exe" } else { "llama-server" });
+        (dir, exe)
+    };
+    let (mut dir, mut exe) = exe_in(&assets);
     if exe.exists() {
         return Ok(exe);
     }
-    eprintln!("terrabeam: fetching llama.cpp {repo}@{tag} ({})", assets.join(" + "));
     let api = format!("https://api.github.com/repos/{repo}/releases/tags/{tag}");
     let digests: HashMap<String, (u64, Option<String>)> = match c.get(&api).send().await.and_then(|r| r.error_for_status()) {
         Ok(r) => r.json::<Value>().await.ok().and_then(|v| v["assets"].as_array().cloned()).unwrap_or_default().iter()
@@ -586,6 +589,18 @@ async fn ensure_llama(c: &reqwest::Client, home: &Path, h: &hw::Hw, repo: &str, 
             .collect(),
         Err(_) => HashMap::new(),
     };
+    // A release without this machine's exact build (e.g. a fork with fewer targets): take the first fallback it has.
+    if !digests.is_empty() && !assets.iter().all(|a| digests.contains_key(a)) {
+        if let Some(fb) = hw::llama_asset_fallbacks(h, tag).into_iter().find(|s| s.iter().all(|a| digests.contains_key(a))) {
+            eprintln!("terrabeam: {repo}@{tag} has no {}; using {}", assets[0], fb[0]);
+            assets = fb;
+            (dir, exe) = exe_in(&assets);
+            if exe.exists() {
+                return Ok(exe);
+            }
+        }
+    }
+    eprintln!("terrabeam: fetching llama.cpp {repo}@{tag} ({})", assets.join(" + "));
     for asset in &assets {
         let url = format!("https://github.com/{repo}/releases/download/{tag}/{asset}");
         let (size, dig) = digests.get(asset).cloned().map(|(s, d)| (Some(s).filter(|s| *s > 0), d)).unwrap_or((None, None));
