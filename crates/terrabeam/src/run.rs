@@ -497,8 +497,11 @@ async fn resolve_model(c: &reqwest::Client, home: &Path, a: &RunArgs) -> Result<
 
 fn generic_manifest(name: &str, quants: Vec<Quant>) -> Manifest {
     Manifest {
-        schema: 1, name: name.to_string(), llama_cpp: DEFAULT_LLAMA_TAG.into(), quants, mtp: None, context: 32768,
+        schema: 1, name: name.to_string(), stage: None, mission: None,
+        llama_cpp: DEFAULT_LLAMA_TAG.into(), quants, mtp: None, context: 32768,
         sampling: Default::default(), // llama-server uses the model's own recommended sampling from the GGUF when present
+        loop_cfg: None,
+        formats: Default::default(),
         engram: Some(EngramSpec::default()),
         harness: None,
         adapters: vec![],

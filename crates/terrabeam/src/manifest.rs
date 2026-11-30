@@ -8,9 +8,15 @@ use std::collections::BTreeMap;
 pub struct Manifest {
     pub schema: u32,
     pub name: String,
+    #[serde(default)]
+    pub stage: Option<String>,
+    #[serde(default)]
+    pub mission: Option<String>,
     /// pinned ggml-org/llama.cpp release tag (upstream builds run the model + MTP)
+    #[serde(default)]
     pub llama_cpp: String,
     /// GGUF files, best quality first; terrabeam takes the best one that fits the hardware
+    #[serde(default)]
     pub quants: Vec<Quant>,
     #[serde(default)]
     pub mtp: Option<Mtp>,
@@ -19,6 +25,10 @@ pub struct Manifest {
     /// llama-server defaults for requests that do not set them (Ling: T 1.0 / top_p .95 / top_k 20; greedy loops when thinking)
     #[serde(default)]
     pub sampling: BTreeMap<String, f64>,
+    #[serde(rename = "loop", default)]
+    pub loop_cfg: Option<LoopSpec>,
+    #[serde(default)]
+    pub formats: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     pub engram: Option<EngramSpec>,
     /// the serving setup the model was trained in (terrabeam warns when it runs the model differently)
@@ -27,6 +37,61 @@ pub struct Manifest {
     /// LoRA adapters for this model, e.g. one per agent app (`terrabeam run <repo> --adapter opencode`)
     #[serde(default)]
     pub adapters: Vec<Adapter>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, Default)]
+pub struct LoopSpec {
+    #[serde(default)]
+    pub band: [usize; 2],
+    #[serde(default = "default_passes")]
+    pub passes: usize,
+    #[serde(default)]
+    pub reenter: bool,
+    #[serde(default = "default_reenter_dim")]
+    pub reenter_dim: usize,
+    #[serde(default)]
+    pub per_pass_cache: bool,
+    #[serde(default)]
+    pub train_routers: bool,
+    #[serde(default)]
+    pub adaptive_exit: Option<AdaptiveExitSpec>,
+}
+
+fn default_passes() -> usize {
+    1
+}
+fn default_reenter_dim() -> usize {
+    256
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, Default)]
+pub struct AdaptiveExitSpec {
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub pass1_confidence_threshold: f32,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, Default)]
+pub struct RoutingSpec {
+    #[serde(default)]
+    pub strategy: String,
+    #[serde(default = "default_top_tables")]
+    pub top_tables: usize,
+    #[serde(default = "default_centroids_per_table")]
+    pub centroids_per_table: usize,
+    #[serde(default = "default_embed_dim")]
+    pub embed_dim: usize,
+}
+
+fn default_top_tables() -> usize {
+    5
+}
+fn default_centroids_per_table() -> usize {
+    8
+}
+fn default_embed_dim() -> usize {
+    256
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Default)]
@@ -66,7 +131,17 @@ fn one() -> f32 {
 
 impl Default for EngramSpec {
     fn default() -> Self {
-        EngramSpec { default_pack: default_pack(), packs: BTreeMap::new(), format: "sources".into(), k: 3, ncand: default_ncand(), nprobe: default_nprobe() }
+        EngramSpec {
+            default_pack: default_pack(),
+            packs: BTreeMap::new(),
+            format: "sources".into(),
+            k: 3,
+            ncand: default_ncand(),
+            nprobe: default_nprobe(),
+            routing: None,
+            granularity: None,
+            loop_policy: None,
+        }
     }
 }
 
@@ -121,6 +196,12 @@ pub struct EngramSpec {
     pub ncand: usize,
     #[serde(default = "default_nprobe")]
     pub nprobe: usize,
+    #[serde(default)]
+    pub routing: Option<RoutingSpec>,
+    #[serde(default)]
+    pub granularity: Option<String>,
+    #[serde(default)]
+    pub loop_policy: Option<String>,
 }
 
 fn default_pack() -> String {
@@ -148,5 +229,38 @@ pub struct Pack {
 impl Manifest {
     pub fn quant(&self, name: &str) -> Option<&Quant> {
         self.quants.iter().find(|q| q.name.eq_ignore_ascii_case(name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_schema_1_and_2() {
+        let s1 = r#"{"schema":1,"name":"Moon-Beam-8B-A1B","llama_cpp":"b12078","quants":[{"name":"Q4_K_M","file":"a.gguf","bytes":123}]}"#;
+        let m1: Manifest = serde_json::from_str(s1).unwrap();
+        assert_eq!(m1.schema, 1);
+        assert!(m1.loop_cfg.is_none());
+
+        let s2 = r#"{
+          "schema": 2,
+          "name": "Moon-Beam-2-8B-A1B-Research-Preview",
+          "stage": "research-preview",
+          "loop": {"band":[12,20],"passes":2,"reenter":true,"reenter_dim":256,"per_pass_cache":true,"adaptive_exit":{"mode":"two_stage_engram","pass1_confidence_threshold":0.85}},
+          "formats": {"gguf": {"repo":"tablinum/Moon-Beam-2-8B-A1B-GGUF-Research-Preview"}},
+          "engram": {"default_pack":"lite","format":"tablinum_v2","routing":{"strategy":"hierarchical_centroid","top_tables":5,"centroids_per_table":8,"embed_dim":256},"granularity":"atom_then_expand","loop_policy":"pass1_draft_pass2_verify"}
+        }"#;
+        let m2: Manifest = serde_json::from_str(s2).unwrap();
+        assert_eq!(m2.schema, 2);
+        assert_eq!(m2.stage.as_deref(), Some("research-preview"));
+        let lp = m2.loop_cfg.unwrap();
+        assert_eq!(lp.band, [12, 20]);
+        assert_eq!(lp.passes, 2);
+        assert!(lp.reenter);
+        assert_eq!(lp.adaptive_exit.unwrap().pass1_confidence_threshold, 0.85);
+        let eg = m2.engram.unwrap();
+        assert_eq!(eg.routing.unwrap().top_tables, 5);
+        assert_eq!(eg.granularity.as_deref(), Some("atom_then_expand"));
     }
 }

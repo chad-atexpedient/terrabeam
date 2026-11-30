@@ -91,9 +91,15 @@ struct ServeArgs {
     /// ms-marco-MiniLM-L6-v2 snapshot folder (onnx/model.onnx -> onnxruntime, else candle)
     #[arg(long, env = "CE_DIR")]
     ce_dir: PathBuf,
-    /// first-stage candidates: global (pooled across tables) or split (0.2.x, budget divided per table)
-    #[arg(long, env = "POOL", default_value = "global", value_parser = ["global", "split"])]
+    /// first-stage candidates: global (pooled across tables), split (0.2.x), or hierarchical (Tablinum-Loop centroid router)
+    #[arg(long, env = "POOL", default_value = "global", value_parser = ["global", "split", "hierarchical"])]
     pool: String,
+    /// optional TBLR v1 hierarchical centroid router binary (`domain_router.bin`); activates Pool::Hierarchical
+    #[arg(long, env = "ROUTER")]
+    router: Option<PathBuf>,
+    /// number of tables routed per query when hierarchical routing is active
+    #[arg(long, env = "TOP_TABLES", default_value_t = 5)]
+    top_tables: usize,
     /// /search text cap in characters (engram_serve.py TEXT_CAP); /inject always uses full passages
     #[arg(long, default_value_t = 1400)]
     text_cap: usize,
@@ -109,6 +115,7 @@ struct AppState {
     fast: AtomicU64,
     text_cap: usize,
     backend: Mutex<String>,
+    router_tables: Mutex<usize>,
 }
 
 type S = Arc<AppState>;
@@ -146,6 +153,7 @@ async fn serve(a: ServeArgs) -> Result<()> {
         fast: AtomicU64::new(0),
         text_cap: a.text_cap,
         backend: Mutex::new(String::new()),
+        router_tables: Mutex::new(0),
     });
     // load in the background so /health answers (ready: false) during startup, as the Python sidecar
     let (st2, a2) = (st.clone(), a.clone());
@@ -156,7 +164,14 @@ async fn serve(a: ServeArgs) -> Result<()> {
             let mut eg = engram::Engram::open(&a2.root, &names, &a2.embed_dir, a2.nprobe, a2.ncand)?;
             eg.rerank = Some(engram::rerank::CrossEncoder::open_with(&a2.ce_dir, true, a2.threads)?);
             eg.confident_at = a2.confident_at;
-            if a2.pool == "split" {
+            if let Some(ref rpath) = a2.router {
+                let tr = engram::router::TableRouter::open(rpath)?;
+                *st2.router_tables.lock().unwrap() = tr.tables.len();
+                eg = eg.with_router(tr);
+                eg.pool = engram::Pool::hierarchical(a2.ncand, a2.top_tables);
+            } else if a2.pool == "hierarchical" {
+                eg.pool = engram::Pool::hierarchical(a2.ncand, a2.top_tables);
+            } else if a2.pool == "split" {
                 eg.pool = engram::Pool::Split;
             }
             Ok(eg)
@@ -208,6 +223,7 @@ async fn health(State(st): State<S>) -> Json<Value> {
         "engine": "terrabeam",
         "version": env!("CARGO_PKG_VERSION"),
         "rerank_backend": *st.backend.lock().unwrap(),
+        "router_tables": *st.router_tables.lock().unwrap(),
     }))
 }
 
