@@ -5,6 +5,7 @@ pub mod embed;
 pub mod ivf;
 pub mod passages;
 pub mod rerank;
+pub mod router;
 
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, HashSet};
@@ -45,12 +46,19 @@ pub enum Pool {
     /// `vec_per_table` vector hits from every table pooled, best `vec_keep` by inner product, plus each table's top
     /// `lex_per_table` BM25 hits: recall@3 82.0% on the same tasks at 61 candidates per query (11-19).
     Global { vec_per_table: usize, vec_keep: usize, lex_per_table: usize },
+    /// Route query via `TableRouter` to `top_tables` before running pooled IVF + BM25 candidate retrieval (`O(1)` in N tables).
+    Hierarchical { top_tables: usize, vec_per_table: usize, vec_keep: usize, lex_per_table: usize },
 }
 
 impl Pool {
     /// The default for a candidate budget: 8 vector hits per table, 2/3 of `ncand` kept, one BM25 hit per table.
     pub fn global(ncand: usize) -> Pool {
         Pool::Global { vec_per_table: 8, vec_keep: (ncand * 2 / 3).max(16), lex_per_table: 1 }
+    }
+
+    /// Tablinum-Loop hierarchical routing pool: route to top `top_tables` then pool candidates (`O(1)` scaling).
+    pub fn hierarchical(ncand: usize, top_tables: usize) -> Pool {
+        Pool::Hierarchical { top_tables: top_tables.max(1), vec_per_table: 8, vec_keep: (ncand * 2 / 3).max(16), lex_per_table: 1 }
     }
 }
 
@@ -61,6 +69,7 @@ pub struct Engram {
     pub nprobe: usize,
     pub ncand: usize,
     pub rerank: Option<rerank::CrossEncoder>,
+    pub router: Option<router::TableRouter>,
     /// skip the cross-encoder when the best vector hit is a near-duplicate of the query (Rig sidecar fast lane); 0 = off
     pub confident_at: f32,
 }
@@ -82,7 +91,12 @@ impl Engram {
             );
         }
         let embed = embed::StaticEmbed::open(embed_dir, 256)?;
-        Ok(Engram { tables: out, pool: Pool::global(ncand), embed, nprobe, ncand, rerank: None, confident_at: 0.0 })
+        Ok(Engram { tables: out, pool: Pool::global(ncand), embed, nprobe, ncand, rerank: None, router: None, confident_at: 0.0 })
+    }
+
+    pub fn with_router(mut self, router: router::TableRouter) -> Self {
+        self.router = Some(router);
+        self
     }
 
     /// First stage across many tables without starving them (`Pool::Global`): every table's top `vec_per_table` vector hits
@@ -193,6 +207,27 @@ impl Engram {
         let cand = match self.pool {
             Pool::Split => self.candidates(q, self.ncand, tables)?,
             Pool::Global { vec_per_table, vec_keep, lex_per_table } => self.candidates_global(q, tables, vec_per_table, vec_keep, lex_per_table)?,
+            Pool::Hierarchical { top_tables, vec_per_table, vec_keep, lex_per_table } => {
+                if let Some(router) = &self.router {
+                    let qv = self.embed.embed(q)?;
+                    let allowed: HashSet<&str> = tables.iter().copied().collect();
+                    let routed: Vec<String> = router
+                        .route(&qv, tables.len().max(top_tables))
+                        .into_iter()
+                        .map(|(t, _)| t)
+                        .filter(|t| allowed.contains(t.as_str()))
+                        .take(top_tables)
+                        .collect();
+                    if routed.is_empty() {
+                        self.candidates_global(q, tables, vec_per_table, vec_keep, lex_per_table)?
+                    } else {
+                        let refs: Vec<&str> = routed.iter().map(|s| s.as_str()).collect();
+                        self.candidates_global(q, &refs, vec_per_table, vec_keep, lex_per_table)?
+                    }
+                } else {
+                    self.candidates_global(q, tables, vec_per_table, vec_keep, lex_per_table)?
+                }
+            }
         };
         let mut hits = cand.iter().map(|c| self.fetch(c)).collect::<Result<Vec<_>>>()?;
         if let (Some(ce), false) = (&self.rerank, hits.is_empty()) {
