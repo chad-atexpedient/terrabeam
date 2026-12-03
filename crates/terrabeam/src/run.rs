@@ -102,7 +102,7 @@ pub struct HarnessArgs {
     /// ledger excerpts per question when the context is one long pasted document [default: 12]
     #[arg(long)]
     pub ledger_k_doc: Option<usize>,
-    /// the ledger acts only on requests with at least this many characters of text [default: 32768]
+    /// the ledger acts only on requests with at least this many characters of text [default: 8192]
     #[arg(long)]
     pub ledger_min_chars: Option<usize>,
     /// cross-encoder score an excerpt needs [default: 0]
@@ -117,6 +117,10 @@ pub struct HarnessArgs {
     /// instruction under the conversation's own excerpts: library (the trained V1 wording) or conversation [default: library]
     #[arg(long, value_enum)]
     pub ledger_tail: Option<ledger::Tail>,
+    /// sliding window: send only the most recent part of the history (tokens, e.g. 64K) plus excerpts from all of it;
+    /// per request: header X-Ledger-Window (0 = excerpts only) [default: the whole history]
+    #[arg(long, value_parser = check_ctx)]
+    pub ledger_window: Option<String>,
     /// memory notes recalled per request [default: 3]
     #[arg(long)]
     pub mem_k: Option<usize>,
@@ -309,11 +313,15 @@ pub async fn load_ledger(c: &reqwest::Client, home: &Path, h: &HarnessArgs, mem:
         mode,
         k: h.ledger_k.unwrap_or(6).max(1),
         k_doc: h.ledger_k_doc.unwrap_or(12).max(1),
-        min_chars: h.ledger_min_chars.unwrap_or(32768),
+        min_chars: h.ledger_min_chars.unwrap_or(ledger::MIN_CHARS),
         min_score: h.ledger_min_score.unwrap_or(0.0),
         supersede: h.ledger_supersede.unwrap_or_default(),
         hops: h.ledger_hops.unwrap_or(2).clamp(1, 3),
         tail: h.ledger_tail.unwrap_or_default(),
+        window: h.ledger_window.as_deref().and_then(|w| match parse_ctx(w) {
+            Ok(CtxArg::Tokens(n)) => Some(n as usize),
+            _ => None,
+        }),
         ..Default::default()
     };
     let l = ledger::Ledger::new(cfg, Some(Arc::new(e)), Some(x));
@@ -520,7 +528,7 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
             l => println!(
                 "ledger:   {} (k {}, k_doc {}, hops {}; requests from {} chars)",
                 serde_json::to_value(l).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default(),
-                hh.ledger_k.unwrap_or(6), hh.ledger_k_doc.unwrap_or(12), hh.ledger_hops.unwrap_or(2), hh.ledger_min_chars.unwrap_or(32768)
+                hh.ledger_k.unwrap_or(6), hh.ledger_k_doc.unwrap_or(12), hh.ledger_hops.unwrap_or(2), hh.ledger_min_chars.unwrap_or(ledger::MIN_CHARS)
             ),
         }
         return Ok(());

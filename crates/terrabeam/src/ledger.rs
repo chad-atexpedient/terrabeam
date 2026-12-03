@@ -75,11 +75,14 @@ pub struct Cfg {
     pub max_chars: usize,
     /// the instruction under excerpts of the conversation alone: Library (the trained V1 wording) or Conversation
     pub tail: Tail,
+    /// sliding window: upstream gets the system message, the most recent ~window tokens of history and the last user turn
+    /// with excerpts from the whole conversation (None = the full history)
+    pub window: Option<usize>,
 }
 
 impl Default for Cfg {
     fn default() -> Self {
-        Cfg { mode: Mode::Off, k: 6, k_doc: 12, min_chars: 32_768, min_score: 0.0, supersede: Supersede::Mark, hops: 2, max_chars: 4000, tail: Tail::Library }
+        Cfg { mode: Mode::Off, k: 6, k_doc: 12, min_chars: MIN_CHARS, min_score: 0.0, supersede: Supersede::Mark, hops: 2, max_chars: 4000, tail: Tail::Library, window: None }
     }
 }
 
@@ -351,6 +354,35 @@ pub(crate) fn sub_questions(q: &str) -> Vec<String> {
     }
 }
 
+/// A question naming two or more multi-word entities ("the combined fee of the Brightline Energy and Lumen Telecom contracts")
+/// also gets one query per entity (the question with the other entities taken out), so each one's facts are retrieved on
+/// their own budget. At most 4 queries in all.
+pub(crate) fn entity_queries(subs: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for sq in &subs {
+        out.push(sq.clone());
+        let mut names: Vec<String> = phrases(sq).into_iter().collect();
+        names.sort();
+        if names.len() < 2 {
+            continue;
+        }
+        for keep in &names {
+            let mut q = sq.clone();
+            for other in names.iter().filter(|n| *n != keep) {
+                if let Some(i) = q.to_lowercase().find(other.as_str()) {
+                    q.replace_range(i..i + other.len(), "");
+                }
+            }
+            let q = q.split_whitespace().collect::<Vec<_>>().join(" ").replace(" and ", " ").replace(" , ", ", ");
+            if !out.contains(&q) {
+                out.push(q);
+            }
+        }
+    }
+    out.truncate(4.max(subs.len()));
+    out
+}
+
 pub(crate) fn content_set(a: &mut memindex::TextAnalyzer, t: &str) -> HashSet<String> {
     memindex::terms(a, t).into_iter().filter(|w| !w.chars().any(|c| c.is_ascii_digit())).collect()
 }
@@ -580,7 +612,7 @@ impl Ledger {
 
     fn search(&self, s: &Sess, question: &str, k: usize, hops: usize, doc: bool) -> Vec<Excerpt> {
         let mut a = memindex::analyzer();
-        let subs = sub_questions(question);
+        let subs = entity_queries(sub_questions(question));
         let per = (k / subs.len()).max(2);
         let max_ord = s.next_sent.max(1) as f32;
         // in a document the cross-encoder judges single sentences: a planted fact inside a window of unrelated text scores
@@ -722,6 +754,10 @@ impl Ledger {
         hits
     }
 }
+
+/// The ledger acts on requests with at least this many characters of text (~2K tokens): even at 8K tokens Moon-beam 2 alone
+/// confuses similar documents (Staircase 8K: 20-45% alone, 100% with excerpts).
+pub const MIN_CHARS: usize = 8_192;
 
 /// In a document, sentences scoring more than this below the best one for a question are not excerpts (a planted fact scores
 /// ~5 above the book text around it).
@@ -1153,6 +1189,16 @@ mod tests {
             println!("RETRIEVAL {step:5} {}", row.join(" | "));
         }
         println!("RETRIEVAL TOTAL gold in excerpts {f}/{n} = {:.1}% ; gold wrongly marked replaced {w}", 100.0 * f as f64 / n.max(1) as f64);
+    }
+
+    #[test]
+    fn questions_naming_several_entities_get_one_query_each() {
+        let q = "What is the combined monthly fee of the Brightline Energy and Lumen Telecom contracts, with any changes we made since?";
+        let qs = entity_queries(vec![q.to_string()]);
+        assert_eq!(qs.len(), 3, "{qs:?}");
+        assert!(qs[1..].iter().any(|x| x.contains("Brightline Energy") && !x.contains("Lumen")), "{qs:?}");
+        assert!(qs[1..].iter().any(|x| x.contains("Lumen Telecom") && !x.contains("Brightline")), "{qs:?}");
+        assert_eq!(entity_queries(vec!["Where is Mary?".into()]), vec!["Where is Mary?".to_string()]);
     }
 
     #[test]

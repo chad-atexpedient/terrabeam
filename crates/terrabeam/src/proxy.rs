@@ -63,6 +63,27 @@ pub struct Px {
 
 const STICKY_CAP: usize = 4;
 
+/// The sliding window counts characters, at a conservative 2 per token (CSV text is ~1.6, prose ~4.5).
+const WINDOW_CHARS_PER_TOKEN: usize = 2;
+
+/// First history message a sliding window of `wc` characters keeps of messages[first..last_user]. The start moves in blocks
+/// of wc/4 and only by whole messages, computed from the message sizes alone, so consecutive requests send the same prefix
+/// (the server's cache keeps working) until the history has grown by another block. wc = 0 keeps no history.
+pub fn window_start(chars: &[usize], first: usize, last_user: usize, wc: usize) -> usize {
+    let total: usize = chars[first..last_user].iter().sum();
+    if total <= wc {
+        return first;
+    }
+    let block = (wc / 4).max(1);
+    let start_pos = (total - wc).div_ceil(block) * block;
+    let (mut acc, mut j) = (0usize, first);
+    while j < last_user && acc < start_pos {
+        acc += chars[j];
+        j += 1;
+    }
+    j
+}
+
 /// A memory note at least this relevant (cross-encoder logit) to a personal question outranks library passages that score
 /// below it ("my neighbour" is the user's, not a passage's).
 const PERSONAL_CE: f32 = 0.0;
@@ -386,6 +407,28 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
             }
             sources = hits.iter().map(|h| format!("{}:{}", h.table, h.pid)).collect();
         }
+        // sliding window: the ledger has indexed the whole conversation; upstream sees only its recent part
+        // header X-Ledger-Window: tokens ("64K"), "0" (excerpts only) or "off" (whole history); else the server's setting
+        let window = match hdr(&headers, "x-ledger-window").map(|w| w.trim().to_ascii_lowercase()) {
+            Some(w) if w == "0" => Some(0),
+            Some(w) => match crate::run::parse_ctx(&w) {
+                Ok(crate::run::CtxArg::Tokens(n)) => Some(n as usize),
+                _ => None,
+            },
+            None => px.ledger.as_ref().and_then(|l| l.cfg.window),
+        };
+        if let (Some(wt), Some(msgs)) = (window, v.get_mut("messages").and_then(|m| m.as_array_mut())) {
+            let first = usize::from(msgs.first().is_some_and(|m| m["role"] == "system"));
+            let chars: Vec<usize> = msgs.iter().map(content_len).collect();
+            let mut s = window_start(&chars, first, i, wt * WINDOW_CHARS_PER_TOKEN);
+            while s < i && msgs[s]["role"] != "user" {
+                s += 1;
+            }
+            if s > first {
+                msgs.drain(first..s);
+                extra.push(("x-terrabeam-window", format!("{} of {} history messages sent", i - s, i - first)));
+            }
+        }
     }
     if !sources.is_empty() {
         extra.push(("x-engram-sources", sources.join(",")));
@@ -444,7 +487,7 @@ fn content_len(m: &Value) -> usize {
 
 fn clean(h: &HeaderMap) -> HeaderMap {
     let mut out = h.clone();
-    for k in ["host", "content-length", "x-engram", "x-memory", "x-library-tool", "x-ledger", "connection", "transfer-encoding", "accept-encoding"] {
+    for k in ["host", "content-length", "x-engram", "x-memory", "x-library-tool", "x-ledger", "x-ledger-window", "connection", "transfer-encoding", "accept-encoding"] {
         out.remove(k);
     }
     out
@@ -826,6 +869,30 @@ mod tests {
         let last = a[3]["content"].as_str().unwrap();
         assert!(last.contains("7208") && last.ends_with("Question: What is my gym locker combination?"), "{last}");
         std::fs::remove_dir_all(home).ok();
+    }
+
+    #[test]
+    fn the_window_start_moves_in_blocks_and_never_backwards() {
+        // 1 system + 200 messages of 1000 chars, then the last user turn; window 19,000 chars (block 4,750)
+        let mut chars = vec![50];
+        chars.extend(std::iter::repeat_n(1000, 200));
+        chars.push(80);
+        let last = chars.len() - 1;
+        let s = window_start(&chars, 1, last, 19_000);
+        let kept: usize = chars[s..last].iter().sum();
+        assert!(kept <= 19_000 && kept > 19_000 / 2, "kept {kept}");
+        // the history grows by one more message: the start stays put until another block has accumulated
+        let mut grown = chars.clone();
+        grown.insert(last, 1000);
+        assert_eq!(window_start(&grown, 1, last + 1, 19_000), s, "same prefix within a block");
+        let mut much = chars.clone();
+        for _ in 0..6 {
+            much.insert(last, 1000);
+        }
+        assert!(window_start(&much, 1, last + 6, 19_000) > s, "moves after a block");
+        // short history: nothing dropped; window 0: everything dropped
+        assert_eq!(window_start(&chars, 1, last, 10_000_000), 1);
+        assert_eq!(window_start(&chars, 1, last, 0), last);
     }
 
     #[test]
