@@ -34,6 +34,17 @@ pub enum Mode {
     Both,
 }
 
+/// The instruction under excerpts of the conversation (when no library passage is in the block).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, serde::Serialize, serde::Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Tail {
+    /// the V1 library wording the Beam models are trained on ("use a passage only if it states the answer ...")
+    #[default]
+    Library,
+    /// for the user's own conversation: the latest of two disagreeing excerpts is current, combine several when needed
+    Conversation,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, serde::Serialize, serde::Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Supersede {
@@ -62,11 +73,13 @@ pub struct Cfg {
     pub hops: usize,
     /// total characters of excerpts
     pub max_chars: usize,
+    /// the instruction under excerpts of the conversation alone: Library (the trained V1 wording) or Conversation
+    pub tail: Tail,
 }
 
 impl Default for Cfg {
     fn default() -> Self {
-        Cfg { mode: Mode::Off, k: 6, k_doc: 12, min_chars: 32_768, min_score: 0.0, supersede: Supersede::Mark, hops: 2, max_chars: 4000 }
+        Cfg { mode: Mode::Off, k: 6, k_doc: 12, min_chars: 32_768, min_score: 0.0, supersede: Supersede::Mark, hops: 2, max_chars: 4000, tail: Tail::Library }
     }
 }
 
@@ -350,8 +363,91 @@ fn has_cue(t: &str) -> bool {
 
 /// `later` restates `earlier`: most of the earlier statement's content words come back, with an update cue (or nearly all of
 /// them without one).
-pub(crate) fn restates(earlier: &HashSet<String>, later: &HashSet<String>, later_text: &str) -> bool {
+/// Item codes: tokens mixing letters and digits (Q4, PO-25766, SKU-9190), plus a quarter with its year ("q2 2028"), lowercased.
+pub(crate) fn codes(t: &str) -> HashSet<String> {
+    let toks: Vec<String> = t
+        .split(|c: char| !(c.is_alphanumeric() || c == '-'))
+        .map(|w| w.trim_matches('-').to_lowercase())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let mut out = HashSet::new();
+    for (i, w) in toks.iter().enumerate() {
+        if w.chars().any(|c| c.is_ascii_digit()) && w.chars().any(|c| c.is_alphabetic()) {
+            out.insert(w.clone());
+            let quarter = w.len() == 2 && w.starts_with('q') && w[1..].chars().all(|c| c.is_ascii_digit());
+            if let Some(y) = toks.get(i + 1).filter(|y| quarter && y.len() == 4 && y.chars().all(|c| c.is_ascii_digit())) {
+                out.insert(format!("{w} {y}"));
+            }
+        }
+    }
+    out
+}
+
+/// Names of two or more capitalised words ("Brightline Packaging", "Aaliyah Kowalczyk"), lowercased.
+pub(crate) fn phrases(t: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let mut cur: Vec<String> = vec![];
+    let flush = |cur: &mut Vec<String>, out: &mut HashSet<String>| {
+        if cur.len() >= 2 {
+            out.insert(cur.join(" ").to_lowercase());
+        }
+        cur.clear();
+    };
+    for raw in t.split_whitespace() {
+        let w = raw.trim_matches(|c: char| !c.is_alphanumeric());
+        let cap = w.len() > 1 && w.chars().next().is_some_and(|c| c.is_uppercase()) && w.chars().all(|c| c.is_alphabetic() || c == '\'' || c == '-');
+        if cap {
+            cur.push(w.to_string());
+        } else {
+            flush(&mut cur, &mut out);
+        }
+        if raw.ends_with(|c: char| ".,:;!?)|".contains(c)) {
+            flush(&mut cur, &mut out);
+        }
+    }
+    flush(&mut cur, &mut out);
+    out
+}
+
+/// What a question names: its codes, its multi-word names and its other capitalised words (not question words), lowercased.
+fn ids_of(q: &str) -> Vec<String> {
+    const COMMON: &[&str] = &["what", "where", "who", "whom", "whose", "when", "which", "how", "why", "is", "are", "was", "the", "a",
+        "an", "question", "answer", "in", "on", "of", "and", "for", "to", "my", "our", "your", "please", "do", "does", "did", "can"];
+    let mut v: Vec<String> = codes(q).into_iter().chain(phrases(q)).collect();
+    for w in q.split(|c: char| !(c.is_alphanumeric() || c == '\'' || c == '-')) {
+        let lw = w.to_lowercase();
+        if w.len() > 1 && w.chars().next().is_some_and(|c| c.is_uppercase()) && !COMMON.contains(&lw.as_str()) && !v.iter().any(|x| x.split(' ').any(|p| p == lw)) {
+            v.push(lw);
+        }
+    }
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// How much of what the question names appears in `text` (0..1).
+fn id_match(ids: &[String], text: &str) -> f32 {
+    if ids.is_empty() {
+        return 0.0;
+    }
+    let t = text.to_lowercase();
+    ids.iter().filter(|i| t.contains(i.as_str())).count() as f32 / ids.len() as f32
+}
+
+/// Score added to a candidate holding everything the question names (cross-encoder logits span roughly -10..10).
+const ID_BOOST: f32 = 3.0;
+
+/// `later` restates `earlier`: the same item (its codes come back; when both name multi-word entities, they share one) and
+/// most of its content words, with an update cue (or nearly all of them without one).
+pub(crate) fn restates(earlier: &HashSet<String>, later: &HashSet<String>, earlier_text: &str, later_text: &str) -> bool {
     if earlier.len() < 2 {
+        return false;
+    }
+    if !codes(earlier_text).is_subset(&codes(later_text)) {
+        return false;
+    }
+    let (pe, pl) = (phrases(earlier_text), phrases(later_text));
+    if !pe.is_empty() && !pl.is_empty() && pe.is_disjoint(&pl) {
         return false;
     }
     let c = earlier.intersection(later).count() as f32 / earlier.len() as f32;
@@ -495,7 +591,18 @@ impl Ledger {
             let qt = memindex::terms(&mut a, sq);
             let lex = s.ix.bm25(&qt, CAND, |_| true);
             let mut cand: Vec<u32> = lex.iter().map(|x| x.1).collect();
-            let bm: HashMap<u32, f32> = lex.into_iter().map(|(sc, d)| (d, sc)).collect();
+            let mut bm: HashMap<u32, f32> = lex.into_iter().map(|(sc, d)| (d, sc)).collect();
+            // what the question names (PO-90210, Q2 2028, Brightline Energy): the chunks holding those exact words are candidates too
+            let ids = ids_of(sq);
+            if !ids.is_empty() {
+                let it = memindex::terms(&mut a, &ids.join(" "));
+                for (sc, d) in s.ix.bm25(&it, CAND, |_| true) {
+                    if !cand.contains(&d) {
+                        cand.push(d);
+                        bm.insert(d, sc);
+                    }
+                }
+            }
             if let Some(e) = &self.embed {
                 if let Ok(qv) = e.embed(sq) {
                     for (_, d) in s.ix.dense(&qv, CAND, |_| true) {
@@ -531,7 +638,8 @@ impl Ledger {
                     })
                     .collect(),
             };
-            let mut ranked: Vec<(f32, u64)> = scored.into_iter().map(|(x, u)| (x + 0.5 * s.unit_ord(u) as f32 / max_ord, u)).collect();
+            let mut ranked: Vec<(f32, u64)> =
+                scored.into_iter().map(|(x, u)| (x + 0.5 * s.unit_ord(u) as f32 / max_ord + ID_BOOST * id_match(&ids, s.unit_text(u)), u)).collect();
             ranked.sort_by(|x, y| y.0.total_cmp(&x.0));
             if std::env::var_os("TB_LEDGER_DEBUG").is_some() {
                 eprintln!("ledger debug: {sq:?}: {} chunks, {} units, {} kept", cand.len(), units.len(), ranked.len());
@@ -575,7 +683,7 @@ impl Ledger {
                 for (_, l) in s.ix.bm25(&q, 8, |o| s.chunks[o as usize].ord > c.ord && s.chunks[o as usize].role == Role::User) {
                     let lt = s.text(&s.chunks[l as usize]);
                     let lu = unit(l, 0);
-                    if restates(&et, &content_set(&mut a, lt), lt) && !sel.iter().any(|y| y.1 == lu) && !extra.iter().any(|y| y.1 == lu) {
+                    if restates(&et, &content_set(&mut a, lt), s.text(c), lt) && !sel.iter().any(|y| y.1 == lu) && !extra.iter().any(|y| y.1 == lu) {
                         extra.push((x, lu));
                     }
                 }
@@ -595,7 +703,7 @@ impl Ledger {
             let sets: Vec<HashSet<String>> = hits.iter().map(|h| content_set(&mut a, &h.text)).collect();
             for j in 0..hits.len() {
                 for i in 0..j {
-                    if hits[i].role == Role::User && hits[j].role == Role::User && hits[i].replaced_by.is_none() && restates(&sets[i], &sets[j], &hits[j].text) {
+                    if hits[i].role == Role::User && hits[j].role == Role::User && hits[i].replaced_by.is_none() && restates(&sets[i], &sets[j], &hits[i].text, &hits[j].text) {
                         hits[i].replaced_by = Some(hits[j].turn);
                         hits[j].replaces = Some(hits[i].turn);
                     }
@@ -758,8 +866,8 @@ pub fn as_passages(r: &Recall) -> Vec<String> {
             match (h.role, h.replaced_by, h.replaces) {
                 (Role::Doc, _, _) => format!("From the text above (sentence {} of {}): {t}", h.ord + 1, r.sentences),
                 (Role::Assistant, _, _) => format!("Your assistant answered earlier in this conversation (turn {} of {n}): {t}", h.turn + 1),
-                (Role::User, Some(by), _) => format!("You said earlier in this conversation (turn {} of {n}; replaced at turn {}): {t}", h.turn + 1, by + 1),
-                (Role::User, None, Some(old)) => format!("You said later in this conversation (turn {} of {n}; latest, replaces turn {}): {t}", h.turn + 1, old + 1),
+                (Role::User, Some(by), _) => format!("You said earlier in this conversation (turn {} of {n}; updated at turn {}): {t}", h.turn + 1, by + 1),
+                (Role::User, None, Some(old)) => format!("You said later in this conversation (turn {} of {n}; latest, updates turn {}): {t}", h.turn + 1, old + 1),
                 (Role::User, None, None) => format!("You said earlier in this conversation (turn {} of {n}): {t}", h.turn + 1),
             }
         })
@@ -817,7 +925,7 @@ mod tests {
         let old = r.hits.iter().find(|h| h.text.contains("Marigold")).expect("the earlier statement is shown");
         let new = r.hits.iter().find(|h| h.text.contains("Quartz")).unwrap();
         assert_eq!(old.replaced_by, Some(new.turn));
-        assert!(as_passages(&r).iter().any(|p| p.contains("latest, replaces turn")));
+        assert!(as_passages(&r).iter().any(|p| p.contains("latest, updates turn")));
         // two questions in one: both facts
         let r2 = ask(&l, "u|s", &m, "What is the guest Wi-Fi password at the branch office? Which conference room is booked for the quarterly review?");
         let all: String = r2.hits.iter().map(|h| h.text.clone()).collect();
@@ -943,6 +1051,108 @@ mod tests {
         let t = "He came in at the main\nentrance. \"Have you any news?\" Daniel went to the kitchen. Then\n\nA new paragraph";
         let s: Vec<&str> = prose_sentences(t).into_iter().map(|(a, b)| t[a..b].trim()).collect();
         assert_eq!(s, vec!["He came in at the main\nentrance.", "\"Have you any news?\"", "Daniel went to the kitchen.", "Then", "A new paragraph"]);
+    }
+
+    /// `TB_AUX=... TB_STAIR=staircase.jsonl:<step>:<task index> cargo test -p terrabeam debug_staircase_task -- --ignored
+    /// --nocapture`: the excerpts the ledger returns for one Staircase task (conversation up to that step).
+    #[test]
+    #[ignore]
+    fn debug_staircase_task() {
+        let aux = std::path::PathBuf::from(std::env::var("TB_AUX").unwrap());
+        let spec = std::env::var("TB_STAIR").unwrap();
+        let mut it = spec.rsplitn(3, ':');
+        let (ti, step, path) = (it.next().unwrap().parse::<usize>().unwrap(), it.next().unwrap().to_string(), it.next().unwrap().to_string());
+        let rev = |d: &str| std::fs::read_dir(aux.join(d)).unwrap().flatten().next().unwrap().path();
+        let e = StaticEmbed::open(&rev("sentence-transformers--static-retrieval-mrl-en-v1").join("0_StaticEmbedding"), 256).unwrap();
+        let x = CrossEncoder::open_with(&rev("cross-encoder--ms-marco-MiniLM-L6-v2"), true, 8).unwrap();
+        let l = Ledger::new(Cfg { mode: Mode::Auto, ..Cfg::default() }, Some(Arc::new(e)), Some(Arc::new(x)));
+        let conv: Value = serde_json::from_str(std::io::BufRead::lines(std::io::BufReader::new(std::fs::File::open(&path).unwrap())).next().unwrap().unwrap().as_str()).unwrap();
+        let mut msgs = vec![serde_json::json!({"role": "system", "content": conv["system"]})];
+        let mut task = Value::Null;
+        for st in conv["steps"].as_array().unwrap() {
+            msgs.extend(st["turns"].as_array().unwrap().iter().cloned());
+            if st["step"] == step.as_str() {
+                task = st["tasks"][ti].clone();
+                break;
+            }
+        }
+        let q = format!("{} Answer briefly.", task["question"].as_str().unwrap());
+        msgs.push(serde_json::json!({"role": "user", "content": q}));
+        let (t, n) = conversation_of(&msgs);
+        let tr: Vec<(Role, u32, &str)> = t.iter().map(|(r, j, s)| (*r, *j, s.as_str())).collect();
+        let r = l.recall("dbg", &tr, n, &q, 6);
+        println!("{} | gold {} stale {} | {}", task["question"], task["gold"], task["stale"], r.header());
+        for p in as_passages(&r) {
+            println!("  {}", p.chars().take(240).collect::<String>());
+        }
+    }
+
+    /// Offline retrieval quality on Staircase files (no model): for every task, is the gold value in the excerpts, and is the
+    /// excerpt holding it not marked as replaced? `TB_AUX=... TB_STAIR_ALL=dev.jsonl[:maxstep] cargo test --release -p terrabeam
+    /// eval_staircase_retrieval -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn eval_staircase_retrieval() {
+        let aux = std::path::PathBuf::from(std::env::var("TB_AUX").unwrap());
+        let spec = std::env::var("TB_STAIR_ALL").unwrap();
+        let (path, maxstep) = match spec.split_once(':') {
+            Some((p, m)) => (p.to_string(), Some(m.to_string())),
+            None => (spec.clone(), None),
+        };
+        let rev = |d: &str| std::fs::read_dir(aux.join(d)).unwrap().flatten().next().unwrap().path();
+        let e = Arc::new(StaticEmbed::open(&rev("sentence-transformers--static-retrieval-mrl-en-v1").join("0_StaticEmbedding"), 256).unwrap());
+        let x = Arc::new(CrossEncoder::open_with(&rev("cross-encoder--ms-marco-MiniLM-L6-v2"), true, 8).unwrap());
+        let norm = |t: &str| t.to_lowercase().replace([',', '$'], "");
+        let mut by: std::collections::BTreeMap<(String, String), (u32, u32, u32)> = Default::default();
+        let mut steps_seen: Vec<String> = vec![];
+        for line in std::io::BufRead::lines(std::io::BufReader::new(std::fs::File::open(&path).unwrap())) {
+            let conv: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            let l = Ledger::new(Cfg { mode: Mode::Auto, ..Cfg::default() }, Some(e.clone()), Some(x.clone()));
+            let mut msgs = vec![serde_json::json!({"role": "system", "content": conv["system"]})];
+            for st in conv["steps"].as_array().unwrap() {
+                msgs.extend(st["turns"].as_array().unwrap().iter().cloned());
+                let step = st["step"].as_str().unwrap().to_string();
+                if !steps_seen.contains(&step) {
+                    steps_seen.push(step.clone());
+                }
+                for t in st["tasks"].as_array().unwrap() {
+                    let q = format!("{} Answer briefly.", t["question"].as_str().unwrap());
+                    let mut m2 = msgs.clone();
+                    m2.push(serde_json::json!({"role": "user", "content": q}));
+                    let (tt, n) = conversation_of(&m2);
+                    let tr: Vec<(Role, u32, &str)> = tt.iter().map(|(r, j, s)| (*r, *j, s.as_str())).collect();
+                    let r = l.recall(conv["cid"].as_str().unwrap(), &tr, n, &q, 6);
+                    let ty = t["type"].as_str().unwrap().to_string();
+                    let golds: Vec<String> = t["gold"].as_array().unwrap().iter().map(|g| norm(g.as_str().unwrap())).collect();
+                    let calc = ty == "calculation";
+                    // a calculation needs both fees: the gold sum is never in the text; count it found when the excerpts name both vendors
+                    let found = if calc {
+                        let qn = t["question"].as_str().unwrap();
+                        let names: Vec<&str> = qn.split(" of the ").nth(1).and_then(|z| z.split(" contracts").next()).map(|z| z.split(" and ").collect()).unwrap_or_default();
+                        names.iter().all(|nm| r.hits.iter().any(|h| h.text.contains(nm) && (h.text.contains("fee") || h.text.contains('$'))))
+                    } else {
+                        r.hits.iter().any(|h| golds.iter().any(|g| norm(&h.text).contains(g.as_str())))
+                    };
+                    let wrongly_replaced = !calc && r.hits.iter().any(|h| h.replaced_by.is_some() && golds.iter().any(|g| norm(&h.text).contains(g.as_str())));
+                    let e = by.entry((step.clone(), ty)).or_default();
+                    e.0 += 1;
+                    e.1 += found as u32;
+                    e.2 += wrongly_replaced as u32;
+                }
+                if maxstep.as_deref() == Some(step.as_str()) {
+                    break;
+                }
+            }
+        }
+        let (mut n, mut f, mut w) = (0, 0, 0);
+        for step in &steps_seen {
+            let row: Vec<String> = by.iter().filter(|((s, _), _)| s == step).map(|((_, ty), (a, b, c))| {
+                n += a; f += b; w += c;
+                format!("{ty} {b}/{a}{}", if *c > 0 { format!(" (gold marked replaced {c})") } else { String::new() })
+            }).collect();
+            println!("RETRIEVAL {step:5} {}", row.join(" | "));
+        }
+        println!("RETRIEVAL TOTAL gold in excerpts {f}/{n} = {:.1}% ; gold wrongly marked replaced {w}", 100.0 * f as f64 / n.max(1) as f64);
     }
 
     #[test]

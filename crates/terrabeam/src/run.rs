@@ -114,6 +114,9 @@ pub struct HarnessArgs {
     /// retrieval hops for long documents [default: 2]
     #[arg(long)]
     pub ledger_hops: Option<usize>,
+    /// instruction under the conversation's own excerpts: library (the trained V1 wording) or conversation [default: library]
+    #[arg(long, value_enum)]
+    pub ledger_tail: Option<ledger::Tail>,
     /// memory notes recalled per request [default: 3]
     #[arg(long)]
     pub mem_k: Option<usize>,
@@ -207,6 +210,7 @@ pub fn with_spec(h: &HarnessArgs, spec: Option<&HarnessSpec>) -> HarnessArgs {
         o.ledger_min_chars = o.ledger_min_chars.or(l.min_chars);
         o.ledger_min_score = o.ledger_min_score.or(l.min_score);
         o.ledger_supersede = o.ledger_supersede.or(l.supersede);
+        o.ledger_tail = o.ledger_tail.or(l.tail);
     }
     if o.tools.is_none() {
         o.tools = s.tools.clone();
@@ -309,6 +313,7 @@ pub async fn load_ledger(c: &reqwest::Client, home: &Path, h: &HarnessArgs, mem:
         min_score: h.ledger_min_score.unwrap_or(0.0),
         supersede: h.ledger_supersede.unwrap_or_default(),
         hops: h.ledger_hops.unwrap_or(2).clamp(1, 3),
+        tail: h.ledger_tail.unwrap_or_default(),
         ..Default::default()
     };
     let l = ledger::Ledger::new(cfg, Some(Arc::new(e)), Some(x));

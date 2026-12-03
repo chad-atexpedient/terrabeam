@@ -12,6 +12,11 @@ use serde_json::Value;
 pub const V1_HEAD: &str = "Reference passages (retrieved automatically; they may be incomplete or irrelevant):\n";
 pub const V1_TAIL: &str = "\n\nUse a passage only if it states the answer to this exact question. A passage about a related but different item, \
 version, year, rule or case does not answer it: then rely on your own knowledge, or say you don't know.\n\nQuestion: ";
+/// The tail under excerpts of the user's own conversation (no library passages): they are evidence, the latest one wins, and
+/// an answer may need several of them.
+pub const CONV_TAIL: &str = "\n\nThese passages are from earlier in this conversation (or the text above). When two of them disagree, the \
+latest one is current. Answer from them, combining several when the question needs it; if they do not contain the answer, say you \
+don't know.\n\nQuestion: ";
 const SOURCES_HEAD: &str = "Sources retrieved from Rig's knowledge tables for the message below. ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -57,15 +62,21 @@ pub fn question_of(text: &str) -> (usize, &str) {
 /// question). A long turn keeps its body byte for byte and gets the block + its question appended after it, so the prompt up
 /// to the end of the body stays identical between requests (llama.cpp can then reuse its cache for hybrid models, whose
 /// recurrent state cannot be rewound to an arbitrary point).
+#[allow(dead_code)] // the V1 default, kept for callers that have no tail choice (tests use it)
 pub fn compose(format: Format, text: &str, srcs: &[Src], nonce: &str) -> String {
+    compose_with(format, text, srcs, nonce, V1_TAIL)
+}
+
+/// [`compose`] with the given Tablinum tail (V1_TAIL or CONV_TAIL).
+pub fn compose_with(format: Format, text: &str, srcs: &[Src], nonce: &str, v1_tail: &str) -> String {
     let (start, tail) = question_of(text);
     if start == 0 {
-        return render(format, text, srcs, nonce);
+        return render_with(format, text, srcs, nonce, v1_tail);
     }
     let body = &text[..start];
     // the block always starts after a blank line, so it can be found again ([`block_start`], [`is_injected`])
     let sep = if body.ends_with("\n\n") { "" } else if body.ends_with('\n') { "\n" } else { "\n\n" };
-    format!("{body}{sep}{}", render(format, tail, srcs, nonce))
+    format!("{body}{sep}{}", render_with(format, tail, srcs, nonce, v1_tail))
 }
 
 /// Where a block this proxy appended to a long turn starts (just after the body's "\n\n"), if there is one.
@@ -118,10 +129,14 @@ pub fn last_user(messages: &[Value]) -> Option<(usize, String)> {
 }
 
 pub fn render(format: Format, q: &str, srcs: &[Src], nonce: &str) -> String {
+    render_with(format, q, srcs, nonce, V1_TAIL)
+}
+
+pub fn render_with(format: Format, q: &str, srcs: &[Src], nonce: &str, v1_tail: &str) -> String {
     match format {
         Format::Tablinum => {
             let refs: Vec<String> = srcs.iter().enumerate().map(|(i, s)| format!("[{}] {}", i + 1, s.text)).collect();
-            format!("{V1_HEAD}{}{V1_TAIL}{q}", refs.join("\n"))
+            format!("{V1_HEAD}{}{v1_tail}{q}", refs.join("\n"))
         }
         Format::Sources => {
             let blocks: Vec<String> = srcs

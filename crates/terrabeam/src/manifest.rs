@@ -144,6 +144,8 @@ pub struct LedgerSpec {
     pub min_score: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supersede: Option<crate::ledger::Supersede>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tail: Option<crate::ledger::Tail>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

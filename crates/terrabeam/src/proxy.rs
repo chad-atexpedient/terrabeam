@@ -365,7 +365,13 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
             }
         }
         if !srcs.is_empty() {
-            let new = inject::compose(px.format, &text, &srcs, &inject::new_nonce());
+            // the conversation's own excerpts (no library passage, no memory note) get the conversation tail when configured
+            let conv_only = srcs.iter().all(|s| s.table == "conversation");
+            let tail = match px.ledger.as_ref().map(|l| l.cfg.tail) {
+                Some(ledger::Tail::Conversation) if conv_only => inject::CONV_TAIL,
+                _ => inject::V1_TAIL,
+            };
+            let new = inject::compose_with(px.format, &text, &srcs, &inject::new_nonce(), tail);
             if text.len() > inject::LONG {
                 let mut st = px.sticky.lock().unwrap();
                 let key = sticky_key(&scope, &text);

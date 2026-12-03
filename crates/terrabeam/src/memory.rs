@@ -345,7 +345,7 @@ impl Memory {
                 let scope_ok = |o: &Note| o.user == user && (self.mode == Mode::LongTerm || o.session == session);
                 let hit = g.iter().rev().take(400).position(|o| {
                     scope_ok(o) && o.role == "user" && o.superseded_by.is_none() && !is_question(&o.text) && o.text.len() <= OLD_NOTE_CHARS
-                        && o.text != n.text && crate::ledger::restates(&crate::ledger::content_set(&mut a, &o.text), &later, &n.text)
+                        && o.text != n.text && crate::ledger::restates(&crate::ledger::content_set(&mut a, &o.text), &later, &o.text, &n.text)
                 });
                 if let Some(pos) = hit {
                     let j = g.len() - 1 - pos;
