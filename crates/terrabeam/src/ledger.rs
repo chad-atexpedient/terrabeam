@@ -240,15 +240,57 @@ fn sentences(t: &str) -> Vec<(usize, usize)> {
     out
 }
 
+/// Sentences of running prose (documents): a sentence ends after `.`, `!` or `?` (and any closing quotes or brackets) followed by
+/// whitespace, or at a blank line; a single newline (hard-wrapped text) is just a space.
+fn prose_sentences(t: &str) -> Vec<(usize, usize)> {
+    let b = t.as_bytes();
+    let mut out = vec![];
+    let (mut s, mut i) = (0, 0);
+    while i < b.len() {
+        let mut end = None;
+        if b[i] == b'\n' && i + 1 < b.len() && b[i + 1] == b'\n' {
+            end = Some(i + 2);
+        } else if matches!(b[i], b'.' | b'!' | b'?') {
+            let mut j = i + 1;
+            loop {
+                if j < b.len() && matches!(b[j], b'"' | b'\'' | b')' | b']') {
+                    j += 1;
+                } else if j + 3 <= b.len() && b[j] == 0xE2 && b[j + 1] == 0x80 && matches!(b[j + 2], 0x9D | 0x99) {
+                    j += 3;
+                } else {
+                    break;
+                }
+            }
+            if j == b.len() || b[j].is_ascii_whitespace() {
+                end = Some(j);
+            }
+        }
+        match end {
+            Some(e) => {
+                if t[s..e].trim().len() > 1 {
+                    out.push((s, e));
+                }
+                s = e;
+                i = e;
+            }
+            None => i += 1,
+        }
+    }
+    if t[s..].trim().len() > 1 {
+        out.push((s, t.len()));
+    }
+    out
+}
+
 /// Chunks of one turn: (byte start, byte end, sentences in the chunk). Short turns are one chunk; longer ones sentence windows
-/// of about CHUNK bytes; a very long sentence is cut at whitespace.
-pub(crate) fn chunk_turn(t: &str) -> Vec<(usize, usize, u32)> {
+/// of about CHUNK bytes; a very long sentence is cut at whitespace. `prose`: a document (see [`prose_sentences`]).
+pub(crate) fn chunk_turn(t: &str, prose: bool) -> Vec<(usize, usize, u32)> {
     if t.len() <= WHOLE {
         return vec![(0, t.len(), 1)];
     }
     let mut out: Vec<(usize, usize, u32)> = vec![];
     let mut cur: Option<(usize, usize, u32)> = None;
-    for (s, e) in sentences(t) {
+    for (s, e) in if prose { prose_sentences(t) } else { sentences(t) } {
         let mut parts = vec![];
         if e - s > 2 * CHUNK {
             let mut a = s;
@@ -380,7 +422,7 @@ impl Ledger {
             s.turn_msg.push(*msg);
             s.turn_first_chunk.push((s.chunks.len() + pending.len()) as u32);
             s.turn_first_sent.push(s.next_sent);
-            for (a, b, n) in chunk_turn(t) {
+            for (a, b, n) in chunk_turn(t, *role == Role::Doc) {
                 pending.push((*msg, *role, s.next_sent, t[a..b].trim().to_string()));
                 s.next_sent += n;
             }
@@ -429,17 +471,20 @@ impl Ledger {
             return out;
         }
         let doc = turns.last().is_some_and(|t| t.0 == Role::Doc);
-        out.hits = self.search(&s, question, if doc { self.cfg.k_doc } else { k }, if doc { self.cfg.hops } else { 1 });
+        out.hits = self.search(&s, question, if doc { self.cfg.k_doc } else { k }, if doc { self.cfg.hops } else { 1 }, doc);
         out.recall_ms = t1.elapsed().as_millis() as u64;
         out
     }
 
-    fn search(&self, s: &Sess, question: &str, k: usize, hops: usize) -> Vec<Excerpt> {
+    fn search(&self, s: &Sess, question: &str, k: usize, hops: usize, doc: bool) -> Vec<Excerpt> {
         let mut a = memindex::analyzer();
         let subs = sub_questions(question);
         let per = (k / subs.len()).max(2);
         let max_ord = s.next_sent.max(1) as f32;
-        let mut best: HashMap<u32, f32> = HashMap::new();
+        // in a document the cross-encoder judges single sentences: a planted fact inside a window of unrelated text scores
+        // far below the window's other sentences' noise, and the sentence alone is the clearest excerpt
+        let floor = if doc { f32::MIN } else { self.cfg.min_score };
+        let mut best: HashMap<u64, f32> = HashMap::new();
         for sq in &subs {
             let qt = memindex::terms(&mut a, sq);
             let lex = s.ix.bm25(&qt, CAND, |_| true);
@@ -457,45 +502,65 @@ impl Ledger {
             if cand.is_empty() {
                 continue;
             }
-            let scored: Vec<(f32, u32)> = match &self.ce {
+            // a document sentence needs two content words ("Mary journeyed to the bathroom." has three; "So it's" none)
+            let units: Vec<u64> = s.units(&cand, doc).into_iter().filter(|&u| unit_sent(u) == 0 || memindex::terms(&mut a, s.unit_text(u)).len() >= 2).collect();
+            let scored: Vec<(f32, u64)> = match &self.ce {
                 Some(ce) => {
-                    let texts: Vec<&str> = cand.iter().map(|&d| s.text(&s.chunks[d as usize])).collect();
+                    let texts: Vec<&str> = units.iter().map(|&u| s.unit_text(u)).collect();
                     match ce.score(sq, &texts) {
-                        Ok(sc) => cand.iter().zip(sc).filter(|(_, x)| *x >= self.cfg.min_score).map(|(&d, x)| (x, d)).collect(),
-                        Err(_) => cand.iter().filter_map(|d| bm.get(d).map(|x| (*x, *d))).collect(),
+                        Ok(sc) => {
+                            let floor = if doc { sc.iter().copied().fold(f32::MIN, f32::max) - DOC_GAP } else { floor };
+                            units.iter().zip(sc).filter(|(_, x)| *x >= floor).map(|(&u, x)| (x, u)).collect()
+                        }
+                        Err(_) => units.iter().filter_map(|&u| bm.get(&unit_chunk(u)).map(|x| (*x, u))).collect(),
                     }
                 }
-                // BM25 only: a passage needs real overlap with the question
-                None => cand.iter().filter_map(|d| bm.get(d).filter(|x| **x > 0.5).map(|x| (*x, *d))).collect(),
+                // BM25 only: a passage needs real overlap with the question (a document sentence: one of the question's terms)
+                None => units
+                    .iter()
+                    .filter_map(|&u| {
+                        let x = *bm.get(&unit_chunk(u))?;
+                        let ok = if unit_sent(u) > 0 { memindex::terms(&mut a, s.unit_text(u)).iter().any(|t| qt.contains(t)) } else { x > 0.5 };
+                        ok.then_some((x, u))
+                    })
+                    .collect(),
             };
-            let mut ranked: Vec<(f32, u32)> = scored.into_iter().map(|(x, d)| (x + 0.5 * s.chunks[d as usize].ord as f32 / max_ord, d)).collect();
+            let mut ranked: Vec<(f32, u64)> = scored.into_iter().map(|(x, u)| (x + 0.5 * s.unit_ord(u) as f32 / max_ord, u)).collect();
             ranked.sort_by(|x, y| y.0.total_cmp(&x.0));
-            for (x, d) in ranked.into_iter().take(per) {
-                let e = best.entry(d).or_insert(f32::MIN);
+            if std::env::var_os("TB_LEDGER_DEBUG").is_some() {
+                eprintln!("ledger debug: {sq:?}: {} chunks, {} units, {} kept", cand.len(), units.len(), ranked.len());
+                let find = std::env::var("TB_FIND").unwrap_or_default();
+                for (i, (x, u)) in ranked.iter().enumerate().filter(|(i, (_, u))| *i < 8 || (!find.is_empty() && s.unit_text(*u).contains(&find))) {
+                    let t = s.unit_text(*u).replace('\n', " ");
+                    eprintln!("  #{i:<3} score {x:7.2} | {}", t.chars().take(150).collect::<String>());
+                }
+            }
+            for (x, u) in ranked.into_iter().take(per) {
+                let e = best.entry(u).or_insert(f32::MIN);
                 *e = e.max(x);
             }
         }
-        let mut sel: Vec<(f32, u32)> = best.into_iter().map(|(d, x)| (x, d)).collect();
+        let mut sel: Vec<(f32, u64)> = best.into_iter().map(|(u, x)| (x, u)).collect();
         sel.sort_by(|x, y| y.0.total_cmp(&x.0));
         sel.truncate(k.max(1));
         // further hops (documents): the entities of the best hits ("Daniel" in "Daniel picked up the football") lead to the facts
         // about them ("Daniel went to the kitchen"); a candidate is scored together with the hit that led to it
         for _ in 1..hops.clamp(1, 3) {
-            let found = self.hop(s, &subs, &sel, k, max_ord, &mut a);
+            let found = self.hop(s, &subs, &sel, k, max_ord, doc, &mut a);
             if found.is_empty() {
                 break;
             }
-            for (x, d) in found {
-                if !sel.iter().any(|y| y.1 == d) {
-                    sel.push((x, d));
+            for (x, u) in found {
+                if !sel.iter().any(|y| y.1 == u) {
+                    sel.push((x, u));
                 }
             }
         }
         // updates: for each selected user statement, a later restatement of it (BM25 over its words, later chunks only)
-        let mut extra: Vec<(f32, u32)> = vec![];
+        let mut extra: Vec<(f32, u64)> = vec![];
         if self.cfg.supersede != Supersede::Off {
-            for &(x, d) in &sel {
-                let c = &s.chunks[d as usize];
+            for &(x, u) in &sel {
+                let c = &s.chunks[unit_chunk(u) as usize];
                 if c.role != Role::User {
                     continue;
                 }
@@ -503,8 +568,9 @@ impl Ledger {
                 let q: Vec<String> = et.iter().cloned().collect();
                 for (_, l) in s.ix.bm25(&q, 8, |o| s.chunks[o as usize].ord > c.ord && s.chunks[o as usize].role == Role::User) {
                     let lt = s.text(&s.chunks[l as usize]);
-                    if restates(&et, &content_set(&mut a, lt), lt) && !sel.iter().any(|y| y.1 == l) && !extra.iter().any(|y| y.1 == l) {
-                        extra.push((x, l));
+                    let lu = unit(l, 0);
+                    if restates(&et, &content_set(&mut a, lt), lt) && !sel.iter().any(|y| y.1 == lu) && !extra.iter().any(|y| y.1 == lu) {
+                        extra.push((x, lu));
                     }
                 }
             }
@@ -512,9 +578,9 @@ impl Ledger {
         sel.extend(extra);
         let mut hits: Vec<Excerpt> = sel
             .iter()
-            .map(|&(x, d)| {
-                let c = &s.chunks[d as usize];
-                Excerpt { turn: c.turn, role: c.role, ord: c.ord, text: s.text(c).to_string(), score: x, replaced_by: None, replaces: None }
+            .map(|&(x, u)| {
+                let c = &s.chunks[unit_chunk(u) as usize];
+                Excerpt { turn: c.turn, role: c.role, ord: s.unit_ord(u), text: s.unit_text(u).trim().to_string(), score: x, replaced_by: None, replaces: None }
             })
             .collect();
         hits.sort_by_key(|h| h.ord);
@@ -543,6 +609,53 @@ impl Ledger {
     }
 }
 
+/// In a document, sentences scoring more than this below the best one for a question are not excerpts (a planted fact scores
+/// ~5 above the book text around it).
+const DOC_GAP: f32 = 4.0;
+
+/// A retrieval unit: a whole chunk (`sent` 0) or sentence `sent` (1-based) of a document chunk.
+fn unit(d: u32, sent: u32) -> u64 {
+    ((d as u64) << 16) | sent as u64
+}
+
+fn unit_chunk(u: u64) -> u32 {
+    (u >> 16) as u32
+}
+
+fn unit_sent(u: u64) -> u32 {
+    (u & 0xffff) as u32
+}
+
+impl Sess {
+    /// The units of these chunks: document chunks split into their sentences when `doc`, every other chunk whole.
+    fn units(&self, chunks: &[u32], doc: bool) -> Vec<u64> {
+        let mut out = vec![];
+        for &d in chunks {
+            let c = &self.chunks[d as usize];
+            if doc && c.role == Role::Doc {
+                let n = prose_sentences(self.text(c)).len().min(0xfffe) as u32;
+                out.extend((1..=n).map(|j| unit(d, j)));
+            } else {
+                out.push(unit(d, 0));
+            }
+        }
+        out
+    }
+
+    fn unit_text(&self, u: u64) -> &str {
+        let t = self.text(&self.chunks[unit_chunk(u) as usize]);
+        match unit_sent(u) {
+            0 => t,
+            j => prose_sentences(t).get(j as usize - 1).map(|&(a, b)| &t[a..b]).unwrap_or(t),
+        }
+    }
+
+    /// Sentence ordinal of a unit (its chunk's first sentence + its place in the chunk).
+    fn unit_ord(&self, u: u64) -> u32 {
+        self.chunks[unit_chunk(u) as usize].ord + unit_sent(u).saturating_sub(1)
+    }
+}
+
 /// Capitalised words of a text that are not at the start of a sentence-ish position and not common words: entity names.
 fn entities(t: &str, skip: &HashSet<String>) -> Vec<String> {
     const COMMON: &[&str] = &["The", "A", "An", "I", "It", "He", "She", "They", "We", "You", "In", "On", "At", "And", "But", "Then", "This", "That", "There", "Quick", "Update", "Please", "What", "Where", "Who", "When", "Which", "How", "Why", "Is", "Was", "My", "Our", "Your", "His", "Her", "Their"];
@@ -560,12 +673,15 @@ fn entities(t: &str, skip: &HashSet<String>) -> Vec<String> {
 
 impl Ledger {
     /// One retrieval hop from the current selection: bridge entities of its two best hits, candidates by BM25 over question +
-    /// entity words (and the static embedding of the same), scored by the cross-encoder on "bridge hit + candidate".
-    fn hop(&self, s: &Sess, subs: &[String], sel: &[(f32, u32)], k: usize, max_ord: f32, a: &mut memindex::TextAnalyzer) -> Vec<(f32, u32)> {
+    /// entity words (and the static embedding of the same), scored by the cross-encoder on "bridge hit + candidate". In a
+    /// document the candidates are single sentences.
+    #[allow(clippy::too_many_arguments)]
+    fn hop(&self, s: &Sess, subs: &[String], sel: &[(f32, u64)], k: usize, max_ord: f32, doc: bool, a: &mut memindex::TextAnalyzer) -> Vec<(f32, u64)> {
         let qwords: HashSet<String> = subs.iter().flat_map(|q| q.split(|c: char| !c.is_alphanumeric()).map(|w| w.to_lowercase())).collect();
-        let mut best: Vec<(f32, u32)> = vec![];
+        let floor = if doc { f32::MIN } else { self.cfg.min_score };
+        let mut best: Vec<(f32, u64)> = vec![];
         for &(_, b) in sel.iter().take(2) {
-            let bt = s.text(&s.chunks[b as usize]);
+            let bt = s.unit_text(b).trim();
             let ents = entities(bt, &qwords);
             if ents.is_empty() {
                 continue;
@@ -573,10 +689,10 @@ impl Ledger {
             for sq in subs {
                 let q2 = format!("{sq} {}", ents.join(" "));
                 let qt = memindex::terms(a, &q2);
-                let mut cand: Vec<u32> = s.ix.bm25(&qt, CAND, |d| !sel.iter().any(|y| y.1 == d)).into_iter().map(|x| x.1).collect();
+                let mut cand: Vec<u32> = s.ix.bm25(&qt, CAND, |_| true).into_iter().map(|x| x.1).collect();
                 if let Some(e) = &self.embed {
                     if let Ok(qv) = e.embed(&q2) {
-                        for (_, d) in s.ix.dense(&qv, CAND, |d| !sel.iter().any(|y| y.1 == d)) {
+                        for (_, d) in s.ix.dense(&qv, CAND, |_| true) {
                             if !cand.contains(&d) {
                                 cand.push(d);
                             }
@@ -585,29 +701,37 @@ impl Ledger {
                 }
                 // entity words must appear in the candidate: a hop follows the entity, not the topic
                 let ents_l: Vec<String> = ents.iter().map(|e| e.to_lowercase()).collect();
-                cand.retain(|&d| {
-                    let t = s.text(&s.chunks[d as usize]).to_lowercase();
+                let has_ent = |t: &str| {
+                    let t = t.to_lowercase();
                     ents_l.iter().any(|e| t.split(|c: char| !c.is_alphanumeric() && c != '-').any(|w| w == e))
-                });
-                if cand.is_empty() {
+                };
+                let units: Vec<u64> = s
+                    .units(&cand, doc)
+                    .into_iter()
+                    .filter(|&u| !sel.iter().any(|y| y.1 == u) && has_ent(s.unit_text(u)) && (unit_sent(u) == 0 || memindex::terms(a, s.unit_text(u)).len() >= 2))
+                    .collect();
+                if units.is_empty() {
                     continue;
                 }
-                let scored: Vec<(f32, u32)> = match &self.ce {
+                let scored: Vec<(f32, u64)> = match &self.ce {
                     Some(ce) => {
-                        let pairs: Vec<String> = cand.iter().map(|&d| format!("{bt} {}", s.text(&s.chunks[d as usize]))).collect();
+                        let pairs: Vec<String> = units.iter().map(|&u| format!("{bt} {}", s.unit_text(u).trim())).collect();
                         let refs: Vec<&str> = pairs.iter().map(|p| p.as_str()).collect();
                         match ce.score(sq, &refs) {
-                            Ok(sc) => cand.iter().zip(sc).filter(|(_, x)| *x >= self.cfg.min_score).map(|(&d, x)| (x, d)).collect(),
+                            Ok(sc) => {
+                                let floor = if doc { sc.iter().copied().fold(f32::MIN, f32::max) - DOC_GAP } else { floor };
+                                units.iter().zip(sc).filter(|(_, x)| *x >= floor).map(|(&u, x)| (x, u)).collect()
+                            }
                             Err(_) => vec![],
                         }
                     }
-                    None => cand.iter().map(|&d| (1.0, d)).collect(),
+                    None => units.iter().map(|&u| (1.0, u)).collect(),
                 };
-                for (x, d) in scored {
-                    let x = x + 0.5 * s.chunks[d as usize].ord as f32 / max_ord;
-                    match best.iter_mut().find(|y| y.1 == d) {
+                for (x, u) in scored {
+                    let x = x + 0.5 * s.unit_ord(u) as f32 / max_ord;
+                    match best.iter_mut().find(|y| y.1 == u) {
                         Some(y) => y.0 = y.0.max(x),
-                        None => best.push((x, d)),
+                        None => best.push((x, u)),
                     }
                 }
             }
@@ -665,12 +789,12 @@ mod tests {
     #[test]
     fn chunks_cover_long_turns_in_sentence_windows() {
         let t = "One short sentence. ".repeat(100);
-        let ch = chunk_turn(&t);
+        let ch = chunk_turn(&t, false);
         assert!(ch.len() > 3);
         assert!(ch.iter().all(|&(a, b, _)| b - a <= CHUNK + 30));
         assert_eq!(ch.first().unwrap().0, 0);
         assert!(ch.windows(2).all(|w| w[0].1 == w[1].0), "contiguous");
-        assert_eq!(chunk_turn("Quick note for later: the Wi-Fi password is fjord-2163.").len(), 1);
+        assert_eq!(chunk_turn("Quick note for later: the Wi-Fi password is fjord-2163.", false).len(), 1);
     }
 
     #[test]
@@ -752,6 +876,53 @@ mod tests {
         let one = Ledger::new(Cfg { mode: Mode::Auto, hops: 1, k_doc: 6, ..Cfg::default() }, None, None);
         let r1 = one.recall("d", &turns, 1, "Where is the football?", 6);
         assert!(!r1.hits.iter().any(|h| h.text.contains("kitchen")), "one hop does not reach it");
+    }
+
+    /// `TB_AUX=~/.cache/terrabeam/aux TB_ITEM=babilong_32k_qa1.jsonl:0 cargo test -p terrabeam debug_document_item -- --ignored
+    /// --nocapture` (with TB_LEDGER_DEBUG=1 for every candidate's score): what the ledger returns for one real item.
+    #[test]
+    #[ignore]
+    fn debug_document_item() {
+        let aux = std::path::PathBuf::from(std::env::var("TB_AUX").unwrap());
+        let (path, line) = std::env::var("TB_ITEM").unwrap().rsplit_once(':').map(|(a, b)| (a.to_string(), b.parse::<usize>().unwrap())).unwrap();
+        let rev = |d: &str| std::fs::read_dir(aux.join(d)).unwrap().flatten().next().unwrap().path();
+        let e = StaticEmbed::open(&rev("sentence-transformers--static-retrieval-mrl-en-v1").join("0_StaticEmbedding"), 256).unwrap();
+        let x = CrossEncoder::open_with(&rev("cross-encoder--ms-marco-MiniLM-L6-v2"), true, 8).unwrap();
+        let hops = std::env::var("TB_HOPS").ok().and_then(|h| h.parse().ok()).unwrap_or(2);
+        let min_score = std::env::var("TB_MIN_SCORE").ok().and_then(|h| h.parse().ok()).unwrap_or(0.0);
+        let l = Ledger::new(Cfg { mode: Mode::Auto, hops, min_score, ..Cfg::default() }, Some(Arc::new(e)), Some(Arc::new(x)));
+        let it: Value = serde_json::from_str(std::io::BufRead::lines(std::io::BufReader::new(std::fs::File::open(&path).unwrap())).nth(line).unwrap().unwrap().as_str()).unwrap();
+        let body = it["context"].as_str().unwrap().to_string();
+        let q = format!("Question: {}\nAnswer the question with a single word.", it["question"].as_str().unwrap());
+        if let Ok(find) = std::env::var("TB_FIND") {
+            let ch = chunk_turn(&body, true);
+            let mut a = memindex::analyzer();
+            let mut ix = MemIndex::new(0);
+            for (cs, ce, _) in &ch {
+                ix.push(&memindex::terms(&mut a, &body[*cs..*ce]), None);
+            }
+            let qt = memindex::terms(&mut a, sub_questions(&q)[0].as_str());
+            println!("query terms {qt:?}; {} chunks", ch.len());
+            for (rank, (sc, d)) in ix.bm25(&qt, 1000, |_| true).iter().enumerate() {
+                let t = &body[ch[*d as usize].0..ch[*d as usize].1];
+                if t.contains(&find) {
+                    println!("  bm25 rank {rank} score {sc:.2} terms {:?}", memindex::terms(&mut a, t));
+                }
+            }
+        }
+        let turns = vec![(Role::Doc, 0u32, body.as_str())];
+        let r = l.recall("dbg", &turns, 1, &q, 6);
+        println!("gold {} | {}", it["gold"], r.header());
+        for p in as_passages(&r) {
+            println!("  {}", p.chars().take(220).collect::<String>());
+        }
+    }
+
+    #[test]
+    fn prose_sentences_ignore_hard_wraps() {
+        let t = "He came in at the main\nentrance. \"Have you any news?\" Daniel went to the kitchen. Then\n\nA new paragraph";
+        let s: Vec<&str> = prose_sentences(t).into_iter().map(|(a, b)| t[a..b].trim()).collect();
+        assert_eq!(s, vec!["He came in at the main\nentrance.", "\"Have you any news?\"", "Daniel went to the kitchen.", "Then", "A new paragraph"]);
     }
 
     #[test]
