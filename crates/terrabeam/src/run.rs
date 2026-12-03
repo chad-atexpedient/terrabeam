@@ -481,6 +481,15 @@ pub async fn run(a: RunArgs) -> Result<()> {
             a.lib.memory);
         let (tool, keep) = harness_choice(&a.harness, adapter_harness.as_ref().or(m.harness.as_ref()), true);
         println!("harness:  {}", proxy::harness_id((!a.lib.no_engram).then_some(format), k, if tool && !a.lib.no_engram { "library" } else { "none" }, keep));
+        let hh = with_spec(&a.harness, adapter_harness.as_ref().or(m.harness.as_ref()));
+        match hh.ledger.unwrap_or_default() {
+            ledger::Mode::Off => println!("ledger:   off"),
+            l => println!(
+                "ledger:   {} (k {}, k_doc {}, hops {}; requests from {} chars)",
+                serde_json::to_value(l).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default(),
+                hh.ledger_k.unwrap_or(6), hh.ledger_k_doc.unwrap_or(12), hh.ledger_hops.unwrap_or(2), hh.ledger_min_chars.unwrap_or(32768)
+            ),
+        }
         return Ok(());
     }
     let gguf = files.get(&q, &c).await?;
