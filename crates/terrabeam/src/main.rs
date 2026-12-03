@@ -8,6 +8,7 @@ mod libtools;
 mod record;
 mod hw;
 mod inject;
+mod ledger;
 mod manifest;
 mod mcp;
 mod memory;

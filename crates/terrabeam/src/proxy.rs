@@ -13,7 +13,7 @@
 use crate::assemble::{Assembled, SseReader};
 use crate::history::{History, Lru};
 use crate::record::{Exchange, Recorder};
-use crate::{env, inject, libtools, memory};
+use crate::{env, inject, ledger, libtools, memory};
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path as AxPath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -52,6 +52,8 @@ pub struct Px {
     /// terrabeam's own tools, fixed for the life of the server so the tool list (rendered near the start of the prompt) never
     /// changes between requests or loop steps
     pub tools: Vec<Value>,
+    /// session ledger (long-conversation working memory), when on
+    pub ledger: Option<Arc<ledger::Ledger>>,
 }
 
 impl Px {
@@ -59,7 +61,7 @@ impl Px {
         Px {
             upstream, http: http_client(), eg, tables, format, k, model, mem, mem_k: 3, history: None, recorder: None,
             library_tool: false, max_steps: 6, harness: String::new(), cache: Mutex::new((HashMap::new(), VecDeque::new())),
-            max_body: 256 << 20, tools: vec![],
+            max_body: 256 << 20, tools: vec![], ledger: None,
         }
     }
 }
@@ -117,7 +119,8 @@ fn who(h: &HeaderMap, body: &Value) -> (String, String) {
 
 async fn health(State(px): State<Arc<Px>>) -> Json<Value> {
     Json(json!({"status": "ok", "model": px.model, "engram": px.eg.is_some(), "tables": px.tables, "memory": px.mem.mode,
-        "harness": px.harness, "library_tool": px.library_tool, "keep_reasoning": px.history.is_some(), "record": px.recorder.is_some()}))
+        "harness": px.harness, "library_tool": px.library_tool, "keep_reasoning": px.history.is_some(), "record": px.recorder.is_some(),
+        "ledger": px.ledger.as_ref().map(|l| l.stats())}))
 }
 
 async fn search(State(px): State<Arc<Px>>, Query(p): Query<HashMap<String, String>>) -> Response {
@@ -235,9 +238,11 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
     let flag = v.as_object_mut().and_then(|o| o.remove("engram"));
     let mflag = v.as_object_mut().and_then(|o| o.remove("memory"));
     let tflag = v.as_object_mut().and_then(|o| o.remove("library_tool"));
+    let lflag = v.as_object_mut().and_then(|o| o.remove("ledger"));
     let eh = hdr(&headers, "x-engram").unwrap_or("").to_ascii_lowercase();
     let mh = hdr(&headers, "x-memory").unwrap_or("").to_ascii_lowercase();
     let th = hdr(&headers, "x-library-tool").unwrap_or("").to_ascii_lowercase();
+    let lh = hdr(&headers, "x-ledger").unwrap_or("").to_ascii_lowercase();
     let (user, session) = who(&headers, &v);
     let mut extra = vec![("x-terrabeam-harness", px.harness.clone())];
     let mut sources: Vec<String> = vec![];
@@ -252,7 +257,23 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
     let last = v["messages"].as_array().and_then(|m| inject::last_user(m));
     // the question: a short turn, or the tail of a long one (a pasted document + its question); no query sees the document
     let question = last.as_ref().map(|(_, t)| inject::question_of(t).1.to_string());
+    let ledger_on = px.ledger.as_ref().is_some_and(|l| matches!(l.cfg.mode, ledger::Mode::Auto | ledger::Mode::Both)) && !is_off(&lflag, &lh);
     if let (Some((i, text)), Some(q)) = (last, question.clone()) {
+        // the ledger: excerpts of this conversation that answer the question (indexed once, incrementally)
+        let mut conv: Vec<String> = vec![];
+        if let (Some(lg), true) = (px.ledger.clone(), ledger_on) {
+            let msgs = v["messages"].as_array().map(|m| m.as_slice()).unwrap_or(&[]);
+            if msgs.iter().map(content_len).sum::<usize>() >= lg.cfg.min_chars {
+                let key = format!("{user}|{session}");
+                let rec = tokio::task::block_in_place(|| {
+                    let t = ledger::turns_of(msgs, i);
+                    let tr: Vec<(ledger::Role, u32, &str)> = t.iter().map(|(r, j, s)| (*r, *j, s.as_str())).collect();
+                    lg.recall(&key, &tr, msgs.len() as u32, &q, lg.cfg.k)
+                });
+                extra.push(("x-terrabeam-ledger", rec.header()));
+                conv = ledger::as_passages(&rec);
+            }
+        }
         let notes = if mem_on {
             let msgs = v["messages"].as_array().map(|m| m.as_slice()).unwrap_or(&[]);
             tokio::task::block_in_place(|| px.mem.recall(&user, &session, &q, &memory::ctx_hashes(msgs), px.mem_k))
@@ -269,7 +290,8 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
         // memory first (the user's own earlier words, where a trained model looks for the answer; in the system prompt a
         // library passage about some other landlord won over "my landlord lives in Tallinn"), then the library
         let note_texts = memory::as_passages(&notes);
-        let mut srcs: Vec<inject::Src> = note_texts.iter().map(|t| inject::Src { table: "memory", title: "", text: t }).collect();
+        let mut srcs: Vec<inject::Src> = conv.iter().map(|t| inject::Src { table: "conversation", title: "", text: t }).collect();
+        srcs.extend(note_texts.iter().map(|t| inject::Src { table: "memory", title: "", text: t }));
         srcs.extend(hits.iter().map(|h| inject::Src { table: &h.table, title: &h.passage.title, text: &h.passage.text }));
         if !srcs.is_empty() {
             let new = inject::compose(px.format, &text, &srcs, &inject::new_nonce());
@@ -325,9 +347,18 @@ async fn post_upstream(px: &Px, headers: &HeaderMap, body: Vec<u8>) -> reqwest::
     px.http.post(format!("{}/v1/chat/completions", px.upstream)).headers(h).body(body).send().await
 }
 
+/// Characters of text in a message (string content or text parts), without copying it.
+fn content_len(m: &Value) -> usize {
+    match m.get("content") {
+        Some(Value::String(s)) => s.len(),
+        Some(Value::Array(p)) => p.iter().filter_map(|x| x.get("text").and_then(|t| t.as_str())).map(|t| t.len()).sum(),
+        _ => 0,
+    }
+}
+
 fn clean(h: &HeaderMap) -> HeaderMap {
     let mut out = h.clone();
-    for k in ["host", "content-length", "x-engram", "x-memory", "x-library-tool", "connection", "transfer-encoding", "accept-encoding"] {
+    for k in ["host", "content-length", "x-engram", "x-memory", "x-library-tool", "x-ledger", "connection", "transfer-encoding", "accept-encoding"] {
         out.remove(k);
     }
     out

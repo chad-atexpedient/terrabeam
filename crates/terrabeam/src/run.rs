@@ -6,7 +6,7 @@
 
 use crate::history::History;
 use crate::record::Recorder;
-use crate::{fetch, hw, inject, libtools, manifest::{EngramSpec, HarnessSpec, Manifest, Quant}, memory, packs, proxy};
+use crate::{fetch, hw, inject, ledger, libtools, manifest::{EngramSpec, HarnessSpec, Manifest, Quant}, memory, packs, proxy};
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -91,6 +91,28 @@ pub struct HarnessArgs {
     /// largest request body the proxy accepts, in MiB (a 3M-token conversation is ~12 MB of JSON)
     #[arg(long, default_value_t = 256)]
     pub max_body_mb: usize,
+    /// session ledger: index every turn of a long conversation and put the excerpts that answer the question into the last
+    /// user turn (auto), offer a recall_conversation tool (tool), or both. Per request: "ledger": false or header X-Ledger: off
+    #[arg(long, value_enum, default_value = "off")]
+    pub ledger: ledger::Mode,
+    /// ledger excerpts per question
+    #[arg(long, default_value_t = 6)]
+    pub ledger_k: usize,
+    /// ledger excerpts per question when the context is one long pasted document
+    #[arg(long, default_value_t = 12)]
+    pub ledger_k_doc: usize,
+    /// the ledger acts only on requests with at least this many characters of text
+    #[arg(long, default_value_t = 32768)]
+    pub ledger_min_chars: usize,
+    /// cross-encoder score an excerpt needs
+    #[arg(long, default_value_t = 0.0)]
+    pub ledger_min_score: f32,
+    /// how a later statement that replaces an earlier one is shown
+    #[arg(long, value_enum, default_value = "mark")]
+    pub ledger_supersede: ledger::Supersede,
+    /// retrieval hops for long documents
+    #[arg(long, default_value_t = 2)]
+    pub ledger_hops: usize,
 }
 
 #[derive(clap::Args, Clone, Debug)]
@@ -162,7 +184,7 @@ fn harness_choice(h: &HarnessArgs, spec: Option<&HarnessSpec>, default_keep: boo
 
 /// Build the proxy state: library, memory and the harness options (flags override the model's manifest).
 #[allow(clippy::too_many_arguments)]
-pub fn build_px(upstream: String, lib: Option<(Arc<engram::Engram>, Vec<String>)>, format: inject::Format, k: usize, model: String, mem: Arc<memory::Memory>, h: &HarnessArgs, spec: Option<&HarnessSpec>, default_keep: bool) -> Result<proxy::Px> {
+pub fn build_px(upstream: String, lib: Option<(Arc<engram::Engram>, Vec<String>)>, format: inject::Format, k: usize, model: String, mem: Arc<memory::Memory>, h: &HarnessArgs, spec: Option<&HarnessSpec>, default_keep: bool, ledger: Option<Arc<ledger::Ledger>>) -> Result<proxy::Px> {
     let (tool, keep) = harness_choice(h, spec, default_keep);
     let has_lib = lib.is_some();
     let (eg, tables) = match lib {
@@ -181,12 +203,39 @@ pub fn build_px(upstream: String, lib: Option<(Arc<engram::Engram>, Vec<String>)
         None => None,
     };
     px.harness = proxy::harness_id(has_lib.then_some(format), k, px.library_tool, keep);
+    if let Some(l) = &ledger {
+        px.harness.push_str(&format!(";ledger={}:{}", serde_json::to_value(l.cfg.mode).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default(), l.cfg.k));
+    }
+    px.ledger = ledger;
     if let Some(want) = spec.and_then(|s| s.id.as_deref()) {
         if want != px.harness {
             eprintln!("terrabeam: note - this model was trained in harness {want}; running it as {}", px.harness);
         }
     }
     Ok(px)
+}
+
+/// The session ledger for these options: its own static embedder and cross-encoder (the same pinned models the library uses),
+/// loaded even with --no-engram. None when off.
+pub async fn load_ledger(c: &reqwest::Client, home: &Path, h: &HarnessArgs) -> Result<Option<Arc<ledger::Ledger>>> {
+    if h.ledger == ledger::Mode::Off {
+        return Ok(None);
+    }
+    let emb = fetch_aux(c, home, EMBED_REPO, EMBED_FILES).await?;
+    let ce = fetch_aux(c, home, CE_REPO, CE_FILES).await?;
+    let cfg = ledger::Cfg {
+        mode: h.ledger, k: h.ledger_k.max(1), k_doc: h.ledger_k_doc.max(1), min_chars: h.ledger_min_chars, min_score: h.ledger_min_score,
+        supersede: h.ledger_supersede, hops: h.ledger_hops.clamp(1, 3), ..Default::default()
+    };
+    let l = tokio::task::spawn_blocking(move || -> Result<ledger::Ledger> {
+        let e = engram::embed::StaticEmbed::open(&emb.join("0_StaticEmbedding"), 256)?;
+        let threads = std::thread::available_parallelism().map(|n| n.get().clamp(2, 8)).unwrap_or(4);
+        let x = engram::rerank::CrossEncoder::open_with(&ce, true, threads)?;
+        Ok(ledger::Ledger::new(cfg, Some(Arc::new(e)), Some(Arc::new(x))))
+    })
+    .await??;
+    eprintln!("terrabeam: session ledger {:?} (k {}, {}, requests from {} chars)", l.cfg.mode, l.cfg.k, l.retrievers(), l.cfg.min_chars);
+    Ok(Some(Arc::new(l)))
 }
 
 /// A proxy on a free local port for `terrabeam env`: the same pipeline users get, with memory kept in `mem_home`.
@@ -199,7 +248,8 @@ pub async fn start_proxy_for_env(upstream: &str, lib: &LibArgs, h: &HarnessArgs,
     let (format, k) = fmt_of(lib, &spec);
     std::fs::create_dir_all(mem_home)?;
     let mem = Arc::new(memory::Memory::open(mem_home, lib.memory));
-    let px = Arc::new(build_px(up.clone(), loaded, format, k, format!("env -> {up}"), mem, h, None, true)?);
+    let ledger = load_ledger(&c, &home, h).await?;
+    let px = Arc::new(build_px(up.clone(), loaded, format, k, format!("env -> {up}"), mem, h, None, true, ledger)?);
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = l.local_addr()?;
     let app = proxy::router(px.clone());
@@ -284,7 +334,8 @@ pub async fn proxy_cmd(a: ProxyArgs) -> Result<()> {
         mode = memory::Mode::Off;
     }
     let mem = Arc::new(memory::Memory::open(&home, mode));
-    let px = Arc::new(build_px(up.clone(), lib, format, k, format!("proxy -> {up}"), mem, &a.harness, None, false)?);
+    let ledger = load_ledger(&c, &home, &a.harness).await?;
+    let px = Arc::new(build_px(up.clone(), lib, format, k, format!("proxy -> {up}"), mem, &a.harness, None, false, ledger)?);
     serve_px(px, &a.host, a.port, None).await
 }
 
@@ -437,7 +488,8 @@ pub async fn run(a: RunArgs) -> Result<()> {
         Some((n, _, _)) => format!("{} ({} + {n})", m.name, q.name),
         None => format!("{} ({})", m.name, q.name),
     };
-    let px = Arc::new(build_px(upstream, lib, format, k, label, mem, &a.harness, adapter_harness.as_ref().or(m.harness.as_ref()), true)?);
+    let ledger = load_ledger(&c, &home, &a.harness).await?;
+    let px = Arc::new(build_px(upstream, lib, format, k, label, mem, &a.harness, adapter_harness.as_ref().or(m.harness.as_ref()), true, ledger)?);
     let res = serve_px(px, &a.host, a.port, Some(&mut child)).await;
     child.kill().await.ok(); // also on SIGTERM: a stopped runner must not leave its llama-server behind
     res
