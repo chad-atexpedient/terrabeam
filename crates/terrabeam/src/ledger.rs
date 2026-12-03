@@ -274,7 +274,7 @@ pub(crate) fn sub_questions(q: &str) -> Vec<String> {
     }
 }
 
-fn content_set(a: &mut memindex::TextAnalyzer, t: &str) -> HashSet<String> {
+pub(crate) fn content_set(a: &mut memindex::TextAnalyzer, t: &str) -> HashSet<String> {
     memindex::terms(a, t).into_iter().filter(|w| !w.chars().any(|c| c.is_ascii_digit())).collect()
 }
 
@@ -286,7 +286,7 @@ fn has_cue(t: &str) -> bool {
 
 /// `later` restates `earlier`: most of the earlier statement's content words come back, with an update cue (or nearly all of
 /// them without one).
-fn restates(earlier: &HashSet<String>, later: &HashSet<String>, later_text: &str) -> bool {
+pub(crate) fn restates(earlier: &HashSet<String>, later: &HashSet<String>, later_text: &str) -> bool {
     if earlier.len() < 2 {
         return false;
     }

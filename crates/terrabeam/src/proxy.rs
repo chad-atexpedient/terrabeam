@@ -61,6 +61,15 @@ pub struct Px {
 
 const STICKY_CAP: usize = 4;
 
+/// A memory note at least this relevant (cross-encoder logit) to a personal question outranks library passages that score
+/// below it.
+const PERSONAL_CE: f32 = 3.0;
+
+/// The question is about the user ("my", "I", "me", "our").
+fn is_personal(q: &str) -> bool {
+    q.split(|c: char| !c.is_alphanumeric() && c != '\'').any(|w| matches!(w.to_lowercase().as_str(), "my" | "i" | "me" | "mine" | "our" | "we" | "i'm" | "i've"))
+}
+
 fn sticky_key(scope: &str, text: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -292,19 +301,30 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
                 conv = ledger::as_passages(&rec);
             }
         }
-        let notes = if mem_on {
+        let recalled = if mem_on {
             let msgs = v["messages"].as_array().map(|m| m.as_slice()).unwrap_or(&[]);
-            tokio::task::block_in_place(|| px.mem.recall(&user, &session, &q, &memory::ctx_hashes(msgs), px.mem_k))
+            tokio::task::block_in_place(|| px.mem.recall_scored(&user, &session, &q, &memory::ctx_hashes(msgs), px.mem_k))
         } else {
             vec![]
         };
+        let top_note = recalled.iter().filter(|r| r.note.role == "user").filter_map(|r| r.ce).fold(f32::MIN, f32::max);
+        let notes: Vec<memory::Note> = recalled.into_iter().map(|r| r.note).collect();
         if !notes.is_empty() {
             extra.push(("x-terrabeam-memory", notes.len().to_string()));
         }
-        let hits = match (&px.eg, lib_on) {
+        let mut hits = match (&px.eg, lib_on) {
             (Some(eg), true) => retrieve(&px, eg.clone(), q.clone(), px.k).await.unwrap_or_default(),
             _ => vec![],
         };
+        // a personal question the user's own words answer well: library passages that answer it less well go (a passage about
+        // some landlord living upstairs is not where *my* landlord lives)
+        if top_note >= PERSONAL_CE && is_personal(&q) {
+            let n = hits.len();
+            hits.retain(|h| h.score.is_some_and(|s| s >= top_note));
+            if hits.len() < n {
+                extra.push(("x-terrabeam-library-dropped", (n - hits.len()).to_string()));
+            }
+        }
         // memory first (the user's own earlier words, where a trained model looks for the answer; in the system prompt a
         // library passage about some other landlord won over "my landlord lives in Tallinn"), then the library
         let note_texts = memory::as_passages(&notes);

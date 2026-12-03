@@ -113,6 +113,12 @@ pub struct HarnessArgs {
     /// retrieval hops for long documents
     #[arg(long, default_value_t = 2)]
     pub ledger_hops: usize,
+    /// memory notes recalled per request
+    #[arg(long, default_value_t = 3)]
+    pub mem_k: usize,
+    /// do not re-rank memory notes with the cross-encoder (loaded when memory or the ledger is on)
+    #[arg(long)]
+    pub no_mem_rerank: bool,
 }
 
 #[derive(clap::Args, Clone, Debug)]
@@ -195,6 +201,7 @@ pub fn build_px(upstream: String, lib: Option<(Arc<engram::Engram>, Vec<String>)
     px.library_tool = tool && has_lib;
     px.max_steps = h.max_steps.max(1);
     px.max_body = h.max_body_mb.max(1) << 20;
+    px.mem_k = h.mem_k;
     // terrabeam's tools, decided once: the list is rendered near the start of the prompt and must not change per request
     px.tools = if px.library_tool { libtools::openai_tools(px.mem.mode) } else { vec![] };
     px.history = keep.then(History::default);
@@ -206,6 +213,9 @@ pub fn build_px(upstream: String, lib: Option<(Arc<engram::Engram>, Vec<String>)
     if let Some(l) = &ledger {
         px.harness.push_str(&format!(";ledger={}:{}", serde_json::to_value(l.cfg.mode).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default(), l.cfg.k));
     }
+    if h.mem_k != 3 && px.mem.mode != memory::Mode::Off {
+        px.harness.push_str(&format!(";mem_k={}", h.mem_k));
+    }
     px.ledger = ledger;
     if let Some(want) = spec.and_then(|s| s.id.as_deref()) {
         if want != px.harness {
@@ -216,24 +226,33 @@ pub fn build_px(upstream: String, lib: Option<(Arc<engram::Engram>, Vec<String>)
 }
 
 /// The session ledger for these options: its own static embedder and cross-encoder (the same pinned models the library uses),
-/// loaded even with --no-engram. None when off.
-pub async fn load_ledger(c: &reqwest::Client, home: &Path, h: &HarnessArgs) -> Result<Option<Arc<ledger::Ledger>>> {
-    if h.ledger == ledger::Mode::Off {
+/// loaded even with --no-engram. None when off. The cross-encoder also re-ranks `mem`'s recall (unless --no-mem-rerank).
+pub async fn load_ledger(c: &reqwest::Client, home: &Path, h: &HarnessArgs, mem: &memory::Memory) -> Result<Option<Arc<ledger::Ledger>>> {
+    let mem_rr = mem.mode != memory::Mode::Off && !h.no_mem_rerank;
+    if h.ledger == ledger::Mode::Off && !mem_rr {
         return Ok(None);
     }
     let emb = fetch_aux(c, home, EMBED_REPO, EMBED_FILES).await?;
     let ce = fetch_aux(c, home, CE_REPO, CE_FILES).await?;
+    let (e, x) = tokio::task::spawn_blocking(move || -> Result<(engram::embed::StaticEmbed, engram::rerank::CrossEncoder)> {
+        let e = engram::embed::StaticEmbed::open(&emb.join("0_StaticEmbedding"), 256)?;
+        let threads = std::thread::available_parallelism().map(|n| n.get().clamp(2, 8)).unwrap_or(4);
+        Ok((e, engram::rerank::CrossEncoder::open_with(&ce, true, threads)?))
+    })
+    .await??;
+    let x = Arc::new(x);
+    if mem_rr {
+        mem.set_reranker(x.clone());
+        eprintln!("terrabeam: memory recall re-ranked by the cross-encoder (k {})", h.mem_k);
+    }
+    if h.ledger == ledger::Mode::Off {
+        return Ok(None);
+    }
     let cfg = ledger::Cfg {
         mode: h.ledger, k: h.ledger_k.max(1), k_doc: h.ledger_k_doc.max(1), min_chars: h.ledger_min_chars, min_score: h.ledger_min_score,
         supersede: h.ledger_supersede, hops: h.ledger_hops.clamp(1, 3), ..Default::default()
     };
-    let l = tokio::task::spawn_blocking(move || -> Result<ledger::Ledger> {
-        let e = engram::embed::StaticEmbed::open(&emb.join("0_StaticEmbedding"), 256)?;
-        let threads = std::thread::available_parallelism().map(|n| n.get().clamp(2, 8)).unwrap_or(4);
-        let x = engram::rerank::CrossEncoder::open_with(&ce, true, threads)?;
-        Ok(ledger::Ledger::new(cfg, Some(Arc::new(e)), Some(Arc::new(x))))
-    })
-    .await??;
+    let l = ledger::Ledger::new(cfg, Some(Arc::new(e)), Some(x));
     eprintln!("terrabeam: session ledger {:?} (k {}, {}, requests from {} chars)", l.cfg.mode, l.cfg.k, l.retrievers(), l.cfg.min_chars);
     Ok(Some(Arc::new(l)))
 }
@@ -248,7 +267,7 @@ pub async fn start_proxy_for_env(upstream: &str, lib: &LibArgs, h: &HarnessArgs,
     let (format, k) = fmt_of(lib, &spec);
     std::fs::create_dir_all(mem_home)?;
     let mem = Arc::new(memory::Memory::open(mem_home, lib.memory));
-    let ledger = load_ledger(&c, &home, h).await?;
+    let ledger = load_ledger(&c, &home, h, &mem).await?;
     let px = Arc::new(build_px(up.clone(), loaded, format, k, format!("env -> {up}"), mem, h, None, true, ledger)?);
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = l.local_addr()?;
@@ -334,7 +353,7 @@ pub async fn proxy_cmd(a: ProxyArgs) -> Result<()> {
         mode = memory::Mode::Off;
     }
     let mem = Arc::new(memory::Memory::open(&home, mode));
-    let ledger = load_ledger(&c, &home, &a.harness).await?;
+    let ledger = load_ledger(&c, &home, &a.harness, &mem).await?;
     let px = Arc::new(build_px(up.clone(), lib, format, k, format!("proxy -> {up}"), mem, &a.harness, None, false, ledger)?);
     serve_px(px, &a.host, a.port, None).await
 }
@@ -488,7 +507,7 @@ pub async fn run(a: RunArgs) -> Result<()> {
         Some((n, _, _)) => format!("{} ({} + {n})", m.name, q.name),
         None => format!("{} ({})", m.name, q.name),
     };
-    let ledger = load_ledger(&c, &home, &a.harness).await?;
+    let ledger = load_ledger(&c, &home, &a.harness, &mem).await?;
     let px = Arc::new(build_px(upstream, lib, format, k, label, mem, &a.harness, adapter_harness.as_ref().or(m.harness.as_ref()), true, ledger)?);
     let res = serve_px(px, &a.host, a.port, Some(&mut child)).await;
     child.kill().await.ok(); // also on SIGTERM: a stopped runner must not leave its llama-server behind
