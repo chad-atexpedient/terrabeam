@@ -116,6 +116,10 @@ pub struct HarnessArgs {
     /// memory notes recalled per request
     #[arg(long, default_value_t = 3)]
     pub mem_k: usize,
+    /// terrabeam's tools the model may call: library, memory, conversation (comma list; default: the library tool when
+    /// it is on, with remember / recall when memory is on, plus recall_conversation with --ledger tool|both)
+    #[arg(long, value_delimiter = ',')]
+    pub tools: Option<Vec<String>>,
     /// do not re-rank memory notes with the cross-encoder (loaded when memory or the ledger is on)
     #[arg(long)]
     pub no_mem_rerank: bool,
@@ -198,18 +202,31 @@ pub fn build_px(upstream: String, lib: Option<(Arc<engram::Engram>, Vec<String>)
         None => (None, vec![]),
     };
     let mut px = proxy::Px::new(upstream, eg, tables, format, k, model, mem);
-    px.library_tool = tool && has_lib;
+    let conv = ledger.as_ref().is_some_and(|l| matches!(l.cfg.mode, ledger::Mode::Tool | ledger::Mode::Both));
+    let mem_on = px.mem.mode != memory::Mode::Off;
+    let ts = match &h.tools {
+        Some(list) => {
+            let t = libtools::ToolSet::parse(list)?;
+            if t.library && !has_lib {
+                eprintln!("terrabeam: --tools library needs the library (it is off); not offered");
+            }
+            libtools::ToolSet { library: t.library && has_lib, memory: t.memory && mem_on, conversation: t.conversation && conv }
+        }
+        None => libtools::ToolSet { library: tool && has_lib, memory: tool && has_lib && mem_on, conversation: conv },
+    };
+    px.toolset = ts;
+    px.library_tool = ts.library;
     px.max_steps = h.max_steps.max(1);
     px.max_body = h.max_body_mb.max(1) << 20;
     px.mem_k = h.mem_k;
     // terrabeam's tools, decided once: the list is rendered near the start of the prompt and must not change per request
-    px.tools = if px.library_tool { libtools::openai_tools(px.mem.mode) } else { vec![] };
+    px.tools = if ts.is_empty() { vec![] } else { libtools::openai_tools(ts) };
     px.history = keep.then(History::default);
     px.recorder = match &h.record {
         Some(d) => Some(Recorder::open(d.clone()).with_context(|| format!("--record {}", d.display()))?),
         None => None,
     };
-    px.harness = proxy::harness_id(has_lib.then_some(format), k, px.library_tool, keep);
+    px.harness = proxy::harness_id(has_lib.then_some(format), k, &ts.id(), keep);
     if let Some(l) = &ledger {
         px.harness.push_str(&format!(";ledger={}:{}", serde_json::to_value(l.cfg.mode).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default(), l.cfg.k));
     }
@@ -229,7 +246,10 @@ pub fn build_px(upstream: String, lib: Option<(Arc<engram::Engram>, Vec<String>)
 /// loaded even with --no-engram. None when off. The cross-encoder also re-ranks `mem`'s recall (unless --no-mem-rerank).
 pub async fn load_ledger(c: &reqwest::Client, home: &Path, h: &HarnessArgs, mem: &memory::Memory) -> Result<Option<Arc<ledger::Ledger>>> {
     let mem_rr = mem.mode != memory::Mode::Off && !h.no_mem_rerank;
-    if h.ledger == ledger::Mode::Off && !mem_rr {
+    // --tools conversation needs the ledger, as a tool
+    let conv_tool = h.tools.as_ref().is_some_and(|t| t.iter().any(|x| x.trim().eq_ignore_ascii_case("conversation")));
+    let mode = if h.ledger == ledger::Mode::Off && conv_tool { ledger::Mode::Tool } else { h.ledger };
+    if mode == ledger::Mode::Off && !mem_rr {
         return Ok(None);
     }
     let emb = fetch_aux(c, home, EMBED_REPO, EMBED_FILES).await?;
@@ -245,11 +265,11 @@ pub async fn load_ledger(c: &reqwest::Client, home: &Path, h: &HarnessArgs, mem:
         mem.set_reranker(x.clone());
         eprintln!("terrabeam: memory recall re-ranked by the cross-encoder (k {})", h.mem_k);
     }
-    if h.ledger == ledger::Mode::Off {
+    if mode == ledger::Mode::Off {
         return Ok(None);
     }
     let cfg = ledger::Cfg {
-        mode: h.ledger, k: h.ledger_k.max(1), k_doc: h.ledger_k_doc.max(1), min_chars: h.ledger_min_chars, min_score: h.ledger_min_score,
+        mode, k: h.ledger_k.max(1), k_doc: h.ledger_k_doc.max(1), min_chars: h.ledger_min_chars, min_score: h.ledger_min_score,
         supersede: h.ledger_supersede, hops: h.ledger_hops.clamp(1, 3), ..Default::default()
     };
     let l = ledger::Ledger::new(cfg, Some(Arc::new(e)), Some(x));
@@ -427,7 +447,7 @@ pub async fn run(a: RunArgs) -> Result<()> {
             if a.lib.no_engram { "off".to_string() } else { format!("pack {} , {:?} format, k {}", a.lib.pack.clone().unwrap_or(spec.default_pack.clone()), format, k) },
             a.lib.memory);
         let (tool, keep) = harness_choice(&a.harness, adapter_harness.as_ref().or(m.harness.as_ref()), true);
-        println!("harness:  {}", proxy::harness_id((!a.lib.no_engram).then_some(format), k, tool && !a.lib.no_engram, keep));
+        println!("harness:  {}", proxy::harness_id((!a.lib.no_engram).then_some(format), k, if tool && !a.lib.no_engram { "library" } else { "none" }, keep));
         return Ok(());
     }
     let gguf = files.get(&q, &c).await?;

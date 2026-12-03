@@ -183,6 +183,27 @@ pub fn turns_of(msgs: &[Value], last_user: usize) -> Vec<(Role, u32, String)> {
         .collect()
 }
 
+/// The conversation a request holds, as ledger turns: every user/assistant turn before the last user turn, plus the body of
+/// that turn when it is a long pasted document (document mode; an appended block of ours is not part of it). And the
+/// message count used in labels.
+pub fn conversation_of(msgs: &[Value]) -> (Vec<(Role, u32, String)>, u32) {
+    let Some(i) = msgs.iter().rposition(|m| m.get("role").and_then(|r| r.as_str()) == Some("user")) else {
+        return (turns_of(msgs, msgs.len()), msgs.len() as u32);
+    };
+    let mut t = turns_of(msgs, i);
+    let text = history::text_of(&msgs[i]);
+    if text.len() > crate::inject::LONG {
+        let start = match crate::inject::block_start(&text) {
+            Some(b) => b,
+            None => crate::inject::question_of(&text).0,
+        };
+        if start > 0 {
+            t.push((Role::Doc, i as u32, text[..start].trim_end().to_string()));
+        }
+    }
+    (t, (i + 1) as u32)
+}
+
 fn hash(role: Role, s: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();

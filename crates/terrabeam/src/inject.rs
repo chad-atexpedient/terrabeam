@@ -62,7 +62,23 @@ pub fn compose(format: Format, text: &str, srcs: &[Src], nonce: &str) -> String 
     if start == 0 {
         return render(format, text, srcs, nonce);
     }
-    format!("{}{}", &text[..start], render(format, tail, srcs, nonce))
+    let body = &text[..start];
+    // the block always starts after a blank line, so it can be found again ([`block_start`], [`is_injected`])
+    let sep = if body.ends_with("\n\n") { "" } else if body.ends_with('\n') { "\n" } else { "\n\n" };
+    format!("{body}{sep}{}", render(format, tail, srcs, nonce))
+}
+
+/// Where a block this proxy appended to a long turn starts (just after the body's "\n\n"), if there is one.
+pub fn block_start(t: &str) -> Option<usize> {
+    if t.len() <= LONG {
+        return None;
+    }
+    let mut s = t.len().saturating_sub(64 << 10);
+    while !t.is_char_boundary(s) {
+        s += 1;
+    }
+    let w = &t[s..];
+    [format!("\n\n{V1_HEAD}"), format!("\n\n{SOURCES_HEAD}")].iter().filter_map(|h| w.rfind(h.as_str())).max().map(|j| s + j + 2)
 }
 
 /// A block this proxy (or Rig Chat) already put into the text: at the start of a short turn, or in the last 64 KB of a long one.
