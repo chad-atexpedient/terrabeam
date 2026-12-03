@@ -298,14 +298,25 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
             let msgs = v["messages"].as_array().map(|m| m.as_slice()).unwrap_or(&[]);
             if msgs.iter().map(content_len).sum::<usize>() >= lg.cfg.min_chars {
                 let key = format!("{user}|{session}");
+                // a bug in the ledger must not cost the user the answer: without excerpts then
                 let rec = tokio::task::block_in_place(|| {
-                    // the turns before the question; a long last turn is a pasted document, its body is indexed too
-                    let (t, n) = ledger::conversation_of(msgs);
-                    let tr: Vec<(ledger::Role, u32, &str)> = t.iter().map(|(r, j, s)| (*r, *j, s.as_str())).collect();
-                    lg.recall(&key, &tr, n.max(i as u32 + 1), &q, lg.cfg.k)
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        // the turns before the question; a long last turn is a pasted document, its body is indexed too
+                        let (t, n) = ledger::conversation_of(msgs);
+                        let tr: Vec<(ledger::Role, u32, &str)> = t.iter().map(|(r, j, s)| (*r, *j, s.as_str())).collect();
+                        lg.recall(&key, &tr, n.max(i as u32 + 1), &q, lg.cfg.k)
+                    }))
                 });
-                extra.push(("x-terrabeam-ledger", rec.header()));
-                conv = ledger::as_passages(&rec);
+                match rec {
+                    Ok(rec) => {
+                        extra.push(("x-terrabeam-ledger", rec.header()));
+                        conv = ledger::as_passages(&rec);
+                    }
+                    Err(_) => {
+                        eprintln!("terrabeam: the ledger failed on this request (answered without excerpts); please report it");
+                        extra.push(("x-terrabeam-ledger", "error".to_string()));
+                    }
+                }
             }
         }
         let recalled = if mem_on {

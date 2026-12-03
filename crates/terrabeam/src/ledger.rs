@@ -300,8 +300,9 @@ pub(crate) fn chunk_turn(t: &str, prose: bool) -> Vec<(usize, usize, u32)> {
                     z += 1;
                 }
                 if z < e {
-                    if let Some(w) = t[a..z].rfind(char::is_whitespace).filter(|&w| w > CHUNK / 2) {
-                        z = a + w + 1;
+                    // cut after the whitespace character (it may be several bytes: U+200A hair space is three)
+                    if let Some((w, ch)) = t[a..z].char_indices().rev().find(|(_, c)| c.is_whitespace()).filter(|&(w, _)| w > CHUNK / 2) {
+                        z = a + w + ch.len_utf8();
                     }
                 }
                 parts.push((a, z));
@@ -372,7 +373,7 @@ impl Ledger {
     }
 
     pub fn stats(&self) -> Value {
-        let g = self.sessions.lock().unwrap();
+        let g = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
         let (mut chunks, mut bytes) = (0usize, 0usize);
         for (_, s) in g.iter() {
             if let Ok(s) = s.try_lock() {
@@ -384,7 +385,7 @@ impl Ledger {
     }
 
     fn session(&self, key: &str) -> Arc<Mutex<Sess>> {
-        let mut g = self.sessions.lock().unwrap();
+        let mut g = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
         let s = match g.iter().position(|(k, _)| k == key) {
             Some(p) => g.remove(p).1,
             None => Arc::new(Mutex::new(Sess { ix: MemIndex::new(self.embed.as_ref().map(|e| e.dim()).unwrap_or(0)), ..Default::default() })),
@@ -460,7 +461,12 @@ impl Ledger {
     /// the body of a long last user message as a [`Role::Doc`] turn (then retrieval takes `k_doc` excerpts and `hops` hops).
     pub fn recall(&self, key: &str, turns: &[(Role, u32, &str)], messages: u32, question: &str, k: usize) -> Recall {
         let sess = self.session(key);
-        let mut s = sess.lock().unwrap();
+        // a session whose indexing panicked part-way is rebuilt from scratch, not used half-indexed
+        let mut s = sess.lock().unwrap_or_else(|p| {
+            let mut g = p.into_inner();
+            *g = Sess { ix: MemIndex::new(self.embed.as_ref().map(|e| e.dim()).unwrap_or(0)), ..Default::default() };
+            g
+        });
         let t0 = Instant::now();
         let new_turns = self.sync(&mut s, turns);
         let ingest_ms = t0.elapsed().as_millis() as u64;
@@ -915,6 +921,20 @@ mod tests {
         println!("gold {} | {}", it["gold"], r.header());
         for p in as_passages(&r) {
             println!("  {}", p.chars().take(220).collect::<String>());
+        }
+    }
+
+    #[test]
+    fn long_sentences_are_cut_at_multibyte_spaces_too() {
+        // one long sentence whose spaces are U+200A (3 bytes) and U+3000 (3 bytes): every cut lands after a whole character
+        let t = "word\u{200a}".repeat(400) + &"文字\u{3000}".repeat(300) + ".";
+        for prose in [false, true] {
+            let ch = chunk_turn(&t, prose);
+            assert!(ch.len() > 2);
+            for (a, b, _) in ch {
+                assert!(t.is_char_boundary(a) && t.is_char_boundary(b));
+                let _ = &t[a..b];
+            }
         }
     }
 
