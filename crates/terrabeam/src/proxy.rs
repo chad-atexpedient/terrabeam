@@ -64,8 +64,8 @@ pub struct Px {
 const STICKY_CAP: usize = 4;
 
 /// A memory note at least this relevant (cross-encoder logit) to a personal question outranks library passages that score
-/// below it.
-const PERSONAL_CE: f32 = 3.0;
+/// below it ("my neighbour" is the user's, not a passage's).
+const PERSONAL_CE: f32 = 0.0;
 
 /// The question is about the user ("my", "I", "me", "our").
 fn is_personal(q: &str) -> bool {

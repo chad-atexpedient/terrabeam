@@ -385,8 +385,13 @@ impl Memory {
             .filter(|n| n.user == user && (self.mode == Mode::LongTerm || n.session == session))
             .map(|n| (n, words(&n.text)))
             .collect();
+        // how common a word is, among the user's own statements: the assistant repeating "Bartek" in its reply must not make the
+        // user's "I have a greyhound called Bartek" look less specific
         let mut df: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-        for (_, ws) in &pool {
+        for (n, ws) in &pool {
+            if n.role == "assistant" || n.kind == "fact" {
+                continue;
+            }
             for w in ws.iter().filter(|w| q.contains(*w)) {
                 *df.entry(w.as_str()).or_default() += 1;
             }
@@ -544,6 +549,17 @@ mod tests {
         let doc = format!("{}\n\nWhat does the report conclude?", "The quarterly report shows growth. ".repeat(800));
         m.add("u", "s8", "user", &doc);
         assert!(m.list("u").iter().any(|n| n.text == "What does the report conclude?"));
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn the_assistant_repeating_a_name_does_not_hide_the_users_note() {
+        let home = std::env::temp_dir().join(format!("tb-mem3-{}", std::process::id()));
+        let m = Memory::open(&home, Mode::LongTerm);
+        m.add("u", "s1", "user", "I have a greyhound called Bartek.");
+        m.add("u", "s1", "assistant", "Bartek sounds like a lovely companion!");
+        let r = m.recall("u", "s2", "What kind of animal is Bartek?", &HashSet::new(), 3);
+        assert!(r.first().is_some_and(|n| n.text.contains("greyhound")), "{r:?}");
         std::fs::remove_dir_all(&home).ok();
     }
 
