@@ -66,6 +66,11 @@ pub fn detect() -> Hw {
                 Some((n.trim().to_string(), m.trim().parse().ok()?, f.trim().parse().ok()?))
             })
             .collect();
+        // only the GPUs llama.cpp will see (CUDA_VISIBLE_DEVICES as indices; nvidia-smi lists every GPU)
+        let rows: Vec<(String, u64, u64)> = match visible_gpus() {
+            Some(ix) => rows.into_iter().enumerate().filter(|(i, _)| ix.contains(i)).map(|(_, r)| r).collect(),
+            None => rows,
+        };
         let gpus: Vec<(String, u64)> = rows.iter().map(|r| (r.0.clone(), r.1)).collect();
         let gpu_free_mib: Vec<u64> = rows.iter().map(|r| r.2).collect();
         let cuda = run("nvidia-smi", &[])
@@ -94,6 +99,19 @@ pub fn detect() -> Hw {
         }
     }
     Hw { os, arch, accel: Accel::Cpu, gpus: vec![], ram_mib, gpu_free_mib: vec![], ram_avail_mib: ram_avail_mib() }
+}
+
+/// CUDA_VISIBLE_DEVICES as GPU indices (None when unset or not plain indices, e.g. UUIDs)
+fn visible_gpus() -> Option<Vec<usize>> {
+    parse_visible(&std::env::var("CUDA_VISIBLE_DEVICES").ok()?)
+}
+
+fn parse_visible(v: &str) -> Option<Vec<usize>> {
+    let v = v.trim();
+    if v.is_empty() {
+        return Some(vec![]);
+    }
+    v.split(',').map(|x| x.trim().parse::<usize>().ok()).collect()
 }
 
 /// MemAvailable on Linux (0 elsewhere: the total is used then)
@@ -177,6 +195,14 @@ mod tests {
 
     fn hw(os: &'static str, arch: &'static str, accel: Accel) -> Hw {
         Hw { os, arch, accel, gpus: vec![], ram_mib: 65536, gpu_free_mib: vec![], ram_avail_mib: 0 }
+    }
+
+    #[test]
+    fn visible_devices_are_indices() {
+        assert_eq!(parse_visible("0"), Some(vec![0]));
+        assert_eq!(parse_visible("1, 3"), Some(vec![1, 3]));
+        assert_eq!(parse_visible(""), Some(vec![]));
+        assert_eq!(parse_visible("GPU-5c1e"), None, "UUIDs: keep every GPU");
     }
 
     #[test]
