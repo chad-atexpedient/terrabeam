@@ -215,6 +215,8 @@ pub struct Fin {
     pub mem_on: bool,
     /// the library is on for this request (search_library answers "off" otherwise)
     pub lib_on: bool,
+    /// the last user turn as the client sent it (the answer is stored in history under it)
+    pub prev_user: String,
     /// the request as the client sent it (Null unless recording)
     pub request: Value,
     /// messages the model saw in its last call (only kept when recording)
@@ -241,7 +243,7 @@ impl Fin {
         if let Some(h) = &self.px.history {
             let mut canon = self.hidden.clone();
             canon.push(fm.clone());
-            h.store(&format!("{}|{}", self.user, self.session), visible, canon);
+            h.store(&format!("{}|{}", self.user, self.session), visible, canon, &self.prev_user);
         }
         if let Some(r) = &self.px.recorder {
             let mut traj = self.sent.clone();
@@ -278,6 +280,11 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
             extra.push(("x-terrabeam-restored", n.to_string()));
         }
     }
+    let prev_user = v["messages"]
+        .as_array()
+        .and_then(|m| m.iter().rev().find(|x| x.get("role").and_then(|r| r.as_str()) == Some("user")))
+        .map(history::text_of)
+        .unwrap_or_default();
     let mem_on = px.mem.mode != memory::Mode::Off && !is_off(&mflag, &mh);
     let lib_on = px.eg.is_some() && !is_off(&flag, &eh);
     let last = v["messages"].as_array().and_then(|m| inject::last_user(m));
@@ -374,7 +381,7 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
         v["tools"] = Value::Array(tools);
     }
     let fin = Fin {
-        px: px.clone(), user, session, remember: if mem_on { question } else { None }, mem_on, lib_on, request,
+        px: px.clone(), user, session, remember: if mem_on { question } else { None }, mem_on, lib_on, prev_user, request,
         sent: if px.recorder.is_some() { v["messages"].as_array().cloned().unwrap_or_default() } else { vec![] },
         tools: v.get("tools").cloned(), sources, hidden: vec![], steps: 1, t0,
     };

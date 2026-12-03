@@ -26,6 +26,14 @@ pub struct Manifest {
     pub mtp: Option<Mtp>,
     #[serde(default = "default_ctx")]
     pub context: u32,
+    /// the longest context the model supports (`--ctx max`); default: `context`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_context: Option<u32>,
+    /// device memory per token of context by KV cache type ("f16", "q8_0"): the KV cache plus the attention buffers that grow
+    /// with the context (mask, dequantized cache). With it terrabeam fits the quant, the cache type and the longest context
+    /// to the machine it runs on
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ctx_bytes_per_token: BTreeMap<String, u64>,
     /// llama-server defaults for requests that do not set them (Ling: T 1.0 / top_p .95 / top_k 20; greedy loops when thinking)
     #[serde(default)]
     pub sampling: BTreeMap<String, f64>,

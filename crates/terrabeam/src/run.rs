@@ -138,6 +138,12 @@ pub struct RunArgs {
     /// quant to use (default: the best one that fits this machine)
     #[arg(long)]
     pub quant: Option<String>,
+    /// KV cache type (default: f16 when it fits, else q8_0)
+    #[arg(long, value_parser = ["f16", "q8_0", "q4_0"])]
+    pub kv: Option<String>,
+    /// remember this model's --ctx / --quant / --kv for the next runs (--save alone forgets them: back to fitting)
+    #[arg(long)]
+    pub save: bool,
     #[command(flatten)]
     pub lib: LibArgs,
     /// do not use the MTP draft head
@@ -154,8 +160,10 @@ pub struct RunArgs {
     /// show what would be downloaded and run, then exit
     #[arg(long)]
     pub dry_run: bool,
-    #[arg(long)]
-    pub ctx: Option<u32>,
+    /// context window: tokens, or with K / M (x1024 / x1048576: 128K, 2M, 3M), or "max" for the model's longest (default:
+    /// the longest that fits this machine)
+    #[arg(long, value_parser = check_ctx)]
+    pub ctx: Option<String>,
     #[arg(long, default_value = "main")]
     pub revision: String,
     /// use this llama-server binary instead of the pinned release
@@ -436,9 +444,10 @@ async fn serve_px(px: Arc<proxy::Px>, host: &str, port: u16, child: Option<&mut 
     }
 }
 
-pub async fn run(a: RunArgs) -> Result<()> {
+pub async fn run(mut a: RunArgs) -> Result<()> {
     let c = fetch::client();
     let home = fetch::home();
+    apply_settings(&home, &mut a)?;
     let (m, files) = resolve_model(&c, &home, &a).await?;
     let mut h = hw::detect();
     if a.cpu {
@@ -446,10 +455,28 @@ pub async fn run(a: RunArgs) -> Result<()> {
         h.gpus.clear();
     }
     eprintln!("terrabeam: {} | {}", m.name, h.describe());
-    let q = match &a.quant {
-        Some(n) => m.quant(n).with_context(|| format!("no quant {n} (have: {})", m.quants.iter().map(|q| q.name.as_str()).collect::<Vec<_>>().join(", ")))?.clone(),
-        None => pick_quant(&m, &h).clone(),
+    let fixed = match &a.quant {
+        Some(n) => Some(m.quant(n).with_context(|| format!("no quant {n} (have: {})", m.quants.iter().map(|q| q.name.as_str()).collect::<Vec<_>>().join(", ")))?),
+        None => None,
     };
+    let ctx_arg = a.ctx.as_deref().map(parse_ctx).transpose().map_err(|e| anyhow::anyhow!(e))?;
+    let want_ctx = match ctx_arg {
+        Some(CtxArg::Tokens(n)) => Some(n),
+        Some(CtxArg::Max) => Some(m.max_context.unwrap_or(m.context)),
+        None => None,
+    };
+    let given = |names: &[&str]| a.extra.iter().any(|x| names.contains(&x.as_str()) || names.iter().any(|n| x.starts_with(&format!("{n}="))));
+    // a cache type after `--` wins over --kv
+    let extra_kv = a.extra.iter().enumerate().find_map(|(i, x)| match x.as_str() {
+        "-ctk" | "--cache-type-k" => a.extra.get(i + 1).cloned(),
+        _ => x.strip_prefix("--cache-type-k=").map(String::from),
+    });
+    let kv_user = extra_kv.clone().or(a.kv.clone());
+    let fit = plan_fit(&m, &h, want_ctx, fixed, kv_user.as_deref());
+    let (q, ctx, kv) = (fit.quant.clone(), fit.ctx, fit.kv);
+    if let Some(n) = &fit.note {
+        eprintln!("terrabeam: {n}");
+    }
     let ad = match &a.adapter {
         Some(n) => Some(m.adapters.iter().find(|x| x.name.eq_ignore_ascii_case(n)).with_context(|| {
             format!("no adapter {n} (have: {})", if m.adapters.is_empty() { "none".to_string() } else { m.adapters.iter().map(|x| x.name.as_str()).collect::<Vec<_>>().join(", ") })
@@ -481,6 +508,7 @@ pub async fn run(a: RunArgs) -> Result<()> {
             a.lib.memory);
         let (tool, keep) = harness_choice(&a.harness, adapter_harness.as_ref().or(m.harness.as_ref()), true);
         println!("harness:  {}", proxy::harness_id((!a.lib.no_engram).then_some(format), k, if tool && !a.lib.no_engram { "library" } else { "none" }, keep));
+        println!("context:  {} tokens{}", ctx, kv.as_deref().map(|k| format!(", {k} KV cache")).unwrap_or_default());
         let hh = with_spec(&a.harness, adapter_harness.as_ref().or(m.harness.as_ref()));
         match hh.ledger.unwrap_or_default() {
             ledger::Mode::Off => println!("ledger:   off"),
@@ -519,7 +547,7 @@ pub async fn run(a: RunArgs) -> Result<()> {
     // llama-server on an internal port
     let iport = free_port()?;
     let mut args: Vec<String> = vec![
-        "-m".into(), gguf.to_string_lossy().into(), "--jinja".into(), "-c".into(), a.ctx.unwrap_or(m.context).to_string(),
+        "-m".into(), gguf.to_string_lossy().into(), "--jinja".into(), "-c".into(), ctx.to_string(),
         "--host".into(), "127.0.0.1".into(), "--port".into(), iport.to_string(), "--no-webui".into(), "--alias".into(), m.name.clone(),
     ];
     // the model's own sampling defaults; min_p off unless the manifest sets it (llama.cpp's 0.05 is not part of model cards)
@@ -536,7 +564,13 @@ pub async fn run(a: RunArgs) -> Result<()> {
     if let Some((_, f, scale)) = &adapter {
         args.extend(["--lora-scaled".into(), format!("{}:{scale}", f.to_string_lossy())]);
     }
-    args.extend(long_ctx_args(a.ctx.unwrap_or(m.context), h.ram_mib, &a.extra));
+    if let Some(kv) = kv.as_deref().filter(|_| extra_kv.is_none()) {
+        args.extend(["-ctk".into(), kv.into(), "-ctv".into(), kv.into()]);
+        if !given(&["-fa", "--flash-attn"]) {
+            args.extend(["-fa".into(), "on".into()]); // a quantized V cache needs flash attention
+        }
+    }
+    args.extend(long_ctx_args(ctx, h.ram_mib, &a.extra));
     args.extend(a.extra.iter().cloned());
     let logf = home.join("logs");
     std::fs::create_dir_all(&logf)?;
@@ -689,7 +723,8 @@ async fn resolve_model(c: &reqwest::Client, home: &Path, a: &RunArgs) -> Result<
 fn generic_manifest(name: &str, quants: Vec<Quant>) -> Manifest {
     Manifest {
         schema: 1, name: name.to_string(), stage: None, mission: None,
-        llama_cpp: DEFAULT_LLAMA_TAG.into(), llama_repo: None, quants, mtp: None, context: 32768,
+        llama_cpp: DEFAULT_LLAMA_TAG.into(), llama_repo: None, quants, mtp: None, context: 32768, max_context: None,
+        ctx_bytes_per_token: Default::default(),
         sampling: Default::default(), // llama-server uses the model's own recommended sampling from the GGUF when present
         loop_cfg: None,
         formats: Default::default(),
@@ -715,6 +750,197 @@ fn quant_of(stem: &str) -> Option<String> {
 
 /// Best quant that fits: on a GPU the best one that fits in VRAM with ~1.5 GB for KV/compute, else Q4_K_M (hybrid/CPU);
 /// on CPU Q4_K_M (decode speed tracks bytes) when RAM allows, else the largest that fits half the RAM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CtxArg {
+    Tokens(u32),
+    Max,
+}
+
+fn check_ctx(s: &str) -> std::result::Result<String, String> {
+    parse_ctx(s).map(|_| s.to_string())
+}
+
+pub fn parse_ctx(s: &str) -> std::result::Result<CtxArg, String> {
+    let t = s.trim().to_ascii_lowercase();
+    if t == "max" {
+        return Ok(CtxArg::Max);
+    }
+    let (num, mul) = match t.chars().last() {
+        Some('k') => (&t[..t.len() - 1], 1024f64),
+        Some('m') => (&t[..t.len() - 1], 1_048_576f64),
+        _ => (t.as_str(), 1f64),
+    };
+    let v: f64 = num.parse().map_err(|_| format!("--ctx {s}: a number of tokens, 128K, 2M or max"))?;
+    let n = (v * mul).round();
+    if !(n >= 512.0 && n <= u32::MAX as f64) {
+        return Err(format!("--ctx {s}: out of range"));
+    }
+    Ok(CtxArg::Tokens(n as u32))
+}
+
+/// What runs: the quant, the context and the KV cache type (None = llama.cpp's default, f16), and a line explaining it.
+#[derive(Debug)]
+pub struct Fit<'a> {
+    pub quant: &'a Quant,
+    pub ctx: u32,
+    pub kv: Option<String>,
+    pub note: Option<String>,
+}
+
+const NATIVE_CTX: u32 = 131_072;
+const CTX_STEP: u64 = 65_536;
+
+/// Memory terrabeam may plan with, MiB: free VRAM (all GPUs) less ~1 GiB per GPU for the CUDA context and compute buffers and
+/// a 5% margin; without a GPU, 80% of the available RAM less 2 GiB. 0 = unknown (Vulkan reports no VRAM).
+fn budget_mib(h: &hw::Hw) -> (u64, String) {
+    if !h.gpus.is_empty() {
+        let free = h.vram_free_mib();
+        let what = if h.gpu_free_mib.len() == h.gpus.len() { "free" } else { "total" };
+        return ((free * 95 / 100).saturating_sub(1024 * h.gpus.len() as u64), format!("{:.1} GB {what} VRAM", free as f64 / 1024.0));
+    }
+    let avail = if h.ram_avail_mib > 0 { h.ram_avail_mib } else { h.ram_mib };
+    ((avail * 80 / 100).saturating_sub(2048), format!("{:.0} GB available RAM", avail as f64 / 1024.0))
+}
+
+/// The quant, the KV cache type and the context, fitted to this machine when the manifest gives the memory per token of
+/// context. `want` None = the longest context that fits (up to the manifest's max_context), with the quant that reaches it
+/// (the better quant on ties; Lite-Beam rungs only when no other quant reaches the native 128K) and an f16 cache when that
+/// still fits, else q8_0. `want` Some(n) = n tokens with the best quant and cache type that fit; when nothing does, n is kept
+/// and llama.cpp keeps part of the model in RAM. `fixed` = the user's quant, `kv_user` = the user's cache type.
+pub fn plan_fit<'a>(m: &'a Manifest, h: &hw::Hw, want: Option<u32>, fixed: Option<&'a Quant>, kv_user: Option<&str>) -> Fit<'a> {
+    let maxc = m.max_context.unwrap_or(m.context);
+    let base = |ctx: u32, note: Option<String>| Fit {
+        quant: fixed.unwrap_or_else(|| pick_quant(m, h)), ctx, kv: kv_user.map(String::from), note,
+    };
+    let (budget, what) = budget_mib(h);
+    let per = |kv: &str| m.ctx_bytes_per_token.get(kv).or_else(|| m.ctx_bytes_per_token.get("q8_0")).copied();
+    if m.ctx_bytes_per_token.get("f16").is_none() || budget == 0 {
+        return base(want.unwrap_or(m.context), None);
+    }
+    let mib = |b: u64| b / (1024 * 1024);
+    let kvs: Vec<String> = match kv_user {
+        Some(k) => vec![k.to_string()],
+        None => vec!["f16".into(), "q8_0".into()],
+    };
+    let lite = |q: &Quant| q.name.contains("LB");
+    let (tier1, tier2): (Vec<&Quant>, Vec<&Quant>) = match fixed {
+        Some(q) => (vec![q], vec![]),
+        None => m.quants.iter().filter(|q| q.auto).partition(|q| !lite(q)),
+    };
+    // the longest context this quant + cache type leaves room for (whole 64K steps, at most max_context)
+    let cap = |q: &Quant, kv: &str| -> u32 {
+        let room = budget.saturating_sub(mib(q.bytes)) * 1024 * 1024;
+        let t = room / per(kv).unwrap_or(u64::MAX).max(1);
+        ((t / CTX_STEP) * CTX_STEP).min(maxc as u64) as u32
+    };
+    let used = |q: &Quant, ctx: u32, kv: &str| (mib(q.bytes) + mib(per(kv).unwrap_or(0) * ctx as u64)) as f64 / 1024.0;
+    let how = "change with --ctx 2M|3M|max, --quant <name>, --kv f16|q8_0 (add --save to keep them)";
+    let chosen = match want {
+        None => {
+            let best = |qs: &[&'a Quant]| -> Option<(&'a Quant, String, u32)> {
+                let mut b: Option<(&'a Quant, String, u32)> = None;
+                for &q in qs {
+                    for kv in &kvs {
+                        let c = cap(q, kv);
+                        if b.as_ref().is_none_or(|x| c > x.2) {
+                            b = Some((q, kv.clone(), c));
+                        }
+                    }
+                }
+                b
+            };
+            match best(&tier1) {
+                Some(b) if b.2 >= NATIVE_CTX => Some(b),
+                b1 => best(&tier2).filter(|b2| b2.2 > b1.as_ref().map(|x| x.2).unwrap_or(0)).or(b1),
+            }
+            .filter(|b| b.2 >= 16_384)
+        }
+        Some(n) => tier1.iter().chain(tier2.iter()).find_map(|&q| kvs.iter().find(|kv| cap(q, kv) >= n).map(|kv| (q, kv.clone(), n))),
+    };
+    match chosen {
+        Some((q, kv, ctx)) => {
+            let mut note = format!("fitted to {what}: {} with {ctx} tokens of context, {kv} KV cache (~{:.1} GB)", q.name, used(q, ctx, &kv));
+            if want.is_none() && ctx < maxc {
+                note.push_str(&format!("; the model supports {maxc}"));
+            }
+            note.push_str(&format!("; {how}"));
+            Fit { quant: q, ctx, kv: (kv != "f16" || kv_user.is_some()).then_some(kv), note: Some(note) }
+        }
+        None => {
+            let n = want.unwrap_or(NATIVE_CTX.min(maxc));
+            let mut f = base(n, None);
+            // the least of the model in RAM: the smallest quant above the Lite-Beam rungs
+            if fixed.is_none() {
+                if let Some(q) = tier1.last() {
+                    f.quant = q;
+                }
+            }
+            if f.kv.is_none() {
+                f.kv = Some("q8_0".into());
+            }
+            f.note = Some(format!("{n} tokens of context do not fit {what} next to {}; llama.cpp will keep part of the model in RAM \
+                                  (slower); {how}", f.quant.name));
+            f
+        }
+    }
+}
+
+/// Per-model choices kept between runs ($TERRABEAM_HOME/settings.json, by the model argument): --ctx / --quant / --kv given on
+/// the command line win; `--save` stores the ones given now (none = forget, back to fitting).
+fn apply_settings(home: &Path, a: &mut RunArgs) -> Result<()> {
+    let p = home.join("settings.json");
+    let mut all: serde_json::Map<String, serde_json::Value> =
+        std::fs::read_to_string(&p).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    if a.save {
+        let mut e = serde_json::Map::new();
+        if let Some(c) = &a.ctx {
+            e.insert("ctx".into(), c.clone().into());
+        }
+        if let Some(q) = &a.quant {
+            e.insert("quant".into(), q.clone().into());
+        }
+        if let Some(k) = &a.kv {
+            e.insert("kv".into(), k.clone().into());
+        }
+        if e.is_empty() {
+            all.remove(&a.model);
+            eprintln!("terrabeam: forgot the saved settings for {} (fitting to this machine again)", a.model);
+        } else {
+            eprintln!("terrabeam: saved {} for {} in {}", serde_json::Value::Object(e.clone()), a.model, p.display());
+            all.insert(a.model.clone(), e.into());
+        }
+        std::fs::create_dir_all(home)?;
+        std::fs::write(&p, serde_json::to_string_pretty(&all)?)?;
+        return Ok(());
+    }
+    if let Some(e) = all.get(&a.model) {
+        let mut used = vec![];
+        if a.ctx.is_none() {
+            if let Some(c) = e["ctx"].as_str() {
+                parse_ctx(c).map_err(|e| anyhow::anyhow!("{} in {}", e, p.display()))?;
+                a.ctx = Some(c.to_string());
+                used.push(format!("ctx {c}"));
+            }
+        }
+        if a.quant.is_none() {
+            if let Some(q) = e["quant"].as_str() {
+                a.quant = Some(q.to_string());
+                used.push(format!("quant {q}"));
+            }
+        }
+        if a.kv.is_none() {
+            if let Some(k) = e["kv"].as_str() {
+                a.kv = Some(k.to_string());
+                used.push(format!("kv {k}"));
+            }
+        }
+        if !used.is_empty() {
+            eprintln!("terrabeam: using saved settings ({}) from {}; `terrabeam run {} --save` forgets them", used.join(", "), p.display(), a.model);
+        }
+    }
+    Ok(())
+}
+
 fn pick_quant<'a>(m: &'a Manifest, h: &hw::Hw) -> &'a Quant {
     let mib = |b: u64| b / (1024 * 1024);
     let q4 = m.quants.iter().find(|q| q.name.ends_with("Q4_K_M"));
@@ -918,5 +1144,106 @@ mod spec_tests {
         assert_eq!((o.ledger, o.ledger_k), (Some(ledger::Mode::Off), Some(4)), "flags win");
         assert_eq!(o.tools.as_deref(), Some(&["library".to_string()][..]));
         assert!(with_spec(&none, None).ledger.is_none());
+    }
+}
+
+#[cfg(test)]
+mod fit_tests {
+    use super::*;
+
+    fn mb2() -> Manifest {
+        let gb = |x: f64| (x * 1e9) as u64;
+        let q = |n: &str, b: f64, auto: bool| serde_json::json!({"name": n, "file": format!("{n}.gguf"), "bytes": gb(b), "auto": auto});
+        serde_json::from_value(serde_json::json!({
+            "schema": 2, "name": "mb2", "llama_cpp": "x", "context": 2_097_152, "max_context": 3_145_728,
+            "ctx_bytes_per_token": {"f16": 10240, "q8_0": 7072},
+            "quants": [q("Q8_0-LOOP", 8.42, true), q("Q4_K_M-LOOP", 4.83, true), q("LB2.1-IQ2_M-LOOP", 3.24, true),
+                       q("LB2.1-IQ1_S-Ultra-LOOP", 2.08, true), q("BF16", 15.8, false)]
+        }))
+        .unwrap()
+    }
+
+    fn gpu(gb: u64) -> hw::Hw {
+        hw::Hw { os: "linux", arch: "x86_64", accel: hw::Accel::Cuda { cuda: (12, 8) }, gpus: vec![("GPU".into(), gb * 1024)],
+            ram_mib: 128 * 1024, gpu_free_mib: vec![gb * 1024], ram_avail_mib: 0 }
+    }
+
+    fn fit(m: &Manifest, h: &hw::Hw, want: Option<u32>) -> (String, u32, Option<String>) {
+        let f = plan_fit(m, h, want, None, None);
+        (f.quant.name.clone(), f.ctx, f.kv)
+    }
+
+    #[test]
+    fn ctx_arguments() {
+        assert_eq!(parse_ctx("2M"), Ok(CtxArg::Tokens(2_097_152)));
+        assert_eq!(parse_ctx("3m"), Ok(CtxArg::Tokens(3_145_728)));
+        assert_eq!(parse_ctx("128K"), Ok(CtxArg::Tokens(131_072)));
+        assert_eq!(parse_ctx("1048576"), Ok(CtxArg::Tokens(1_048_576)));
+        assert_eq!(parse_ctx("max"), Ok(CtxArg::Max));
+        assert!(parse_ctx("lots").is_err());
+    }
+
+    #[test]
+    fn the_longest_context_that_fits_by_default() {
+        let m = mb2();
+        let s = |x: &str| x.to_string();
+        // 48 GB: the best quant reaches the model's 3M with an f16 cache
+        assert_eq!(fit(&m, &gpu(48), None), (s("Q8_0-LOOP"), 3_145_728, None));
+        // 24 GB: Q4_K_M with a q8_0 cache reaches further (2.62M) than Q8_0 can (2.10M)
+        assert_eq!(fit(&m, &gpu(24), None), (s("Q4_K_M-LOOP"), 2_621_440, Some(s("q8_0"))));
+        // 12 GB: still Q4_K_M (a Lite-Beam rung only when nothing else reaches 128K)
+        assert_eq!(fit(&m, &gpu(12), None), (s("Q4_K_M-LOOP"), 851_968, Some(s("q8_0"))));
+        // other programs on the GPU: only free memory counts
+        let busy = hw::Hw { gpu_free_mib: vec![12 * 1024], ..gpu(24) };
+        assert_eq!(fit(&m, &busy, None), fit(&m, &gpu(12), None));
+        // CPU only: available RAM
+        let cpu = hw::Hw { gpus: vec![], gpu_free_mib: vec![], accel: hw::Accel::Cpu, ..gpu(0) };
+        assert_eq!(fit(&m, &cpu, None), (s("Q8_0-LOOP"), 3_145_728, None));
+        let note = plan_fit(&m, &gpu(24), None, None, None).note.unwrap();
+        assert!(note.contains("the model supports 3145728") && note.contains("--save"), "{note}");
+    }
+
+    #[test]
+    fn explicit_choices_are_kept() {
+        let m = mb2();
+        let s = |x: &str| x.to_string();
+        // --ctx 2M: the best quant and cache type that hold it
+        assert_eq!(fit(&m, &gpu(24), Some(2_097_152)), (s("Q8_0-LOOP"), 2_097_152, Some(s("q8_0"))));
+        // --ctx 3M on 12 GB: kept (llama.cpp then keeps part of the model in RAM), with a q8_0 cache and a note
+        let f = plan_fit(&m, &gpu(12), Some(3_145_728), None, None);
+        assert_eq!((f.quant.name.as_str(), f.ctx, f.kv.as_deref()), ("Q4_K_M-LOOP", 3_145_728, Some("q8_0")));
+        assert!(f.note.unwrap().contains("do not fit"));
+        // --quant BF16 --kv q8_0 on 48 GB: both kept, the context fitted
+        let f = plan_fit(&m, &gpu(48), None, m.quant("BF16"), Some("q8_0"));
+        assert_eq!((f.quant.name.as_str(), f.ctx, f.kv.as_deref()), ("BF16", 3_145_728, Some("q8_0")));
+        // a manifest without memory figures: as before
+        let mut plain = mb2();
+        plain.ctx_bytes_per_token.clear();
+        assert_eq!(fit(&plain, &gpu(24), None).1, 2_097_152);
+    }
+
+    #[test]
+    fn saved_settings_round_trip() {
+        let home = std::env::temp_dir().join(format!("tb-settings-{}", std::process::id()));
+        let args = |v: &[&str]| -> RunArgs {
+            #[derive(clap::Parser)]
+            struct T {
+                #[command(flatten)]
+                a: RunArgs,
+            }
+            <T as clap::Parser>::parse_from(std::iter::once("t").chain(v.iter().copied())).a
+        };
+        apply_settings(&home, &mut args(&["m/x", "--ctx", "2M", "--kv", "q8_0", "--save"])).unwrap();
+        let mut a = args(&["m/x"]);
+        apply_settings(&home, &mut a).unwrap();
+        assert_eq!((a.ctx.as_deref(), a.kv.as_deref(), a.quant.as_deref()), (Some("2M"), Some("q8_0"), None));
+        let mut b = args(&["m/x", "--ctx", "1M"]);
+        apply_settings(&home, &mut b).unwrap();
+        assert_eq!(b.ctx.as_deref(), Some("1M"), "the command line wins");
+        apply_settings(&home, &mut args(&["m/x", "--save"])).unwrap();
+        let mut c = args(&["m/x"]);
+        apply_settings(&home, &mut c).unwrap();
+        assert!(c.ctx.is_none() && c.kv.is_none(), "--save alone forgets");
+        std::fs::remove_dir_all(&home).ok();
     }
 }
