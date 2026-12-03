@@ -93,29 +93,30 @@ pub struct HarnessArgs {
     pub max_body_mb: usize,
     /// session ledger: index every turn of a long conversation and put the excerpts that answer the question into the last
     /// user turn (auto), offer a recall_conversation tool (tool), or both. Per request: "ledger": false or header X-Ledger: off
-    #[arg(long, value_enum, default_value = "off")]
-    pub ledger: ledger::Mode,
-    /// ledger excerpts per question
-    #[arg(long, default_value_t = 6)]
-    pub ledger_k: usize,
-    /// ledger excerpts per question when the context is one long pasted document
-    #[arg(long, default_value_t = 12)]
-    pub ledger_k_doc: usize,
-    /// the ledger acts only on requests with at least this many characters of text
-    #[arg(long, default_value_t = 32768)]
-    pub ledger_min_chars: usize,
-    /// cross-encoder score an excerpt needs
-    #[arg(long, default_value_t = 0.0)]
-    pub ledger_min_score: f32,
-    /// how a later statement that replaces an earlier one is shown
-    #[arg(long, value_enum, default_value = "mark")]
-    pub ledger_supersede: ledger::Supersede,
-    /// retrieval hops for long documents
-    #[arg(long, default_value_t = 2)]
-    pub ledger_hops: usize,
-    /// memory notes recalled per request
-    #[arg(long, default_value_t = 3)]
-    pub mem_k: usize,
+    /// (default: the model manifest's harness.ledger, else off)
+    #[arg(long, value_enum)]
+    pub ledger: Option<ledger::Mode>,
+    /// ledger excerpts per question [default: 6]
+    #[arg(long)]
+    pub ledger_k: Option<usize>,
+    /// ledger excerpts per question when the context is one long pasted document [default: 12]
+    #[arg(long)]
+    pub ledger_k_doc: Option<usize>,
+    /// the ledger acts only on requests with at least this many characters of text [default: 32768]
+    #[arg(long)]
+    pub ledger_min_chars: Option<usize>,
+    /// cross-encoder score an excerpt needs [default: 0]
+    #[arg(long)]
+    pub ledger_min_score: Option<f32>,
+    /// how a later statement that replaces an earlier one is shown [default: mark]
+    #[arg(long, value_enum)]
+    pub ledger_supersede: Option<ledger::Supersede>,
+    /// retrieval hops for long documents [default: 2]
+    #[arg(long)]
+    pub ledger_hops: Option<usize>,
+    /// memory notes recalled per request [default: 3]
+    #[arg(long)]
+    pub mem_k: Option<usize>,
     /// terrabeam's tools the model may call: library, memory, conversation (comma list; default: the library tool when
     /// it is on, with remember / recall when memory is on, plus recall_conversation with --ledger tool|both)
     #[arg(long, value_delimiter = ',')]
@@ -186,6 +187,26 @@ pub struct ProxyArgs {
 }
 
 /// (library tool, keep reasoning): flags first, then the model's manifest, then the command's default.
+/// The options with the model manifest's harness filling in what was not given on the command line.
+pub fn with_spec(h: &HarnessArgs, spec: Option<&HarnessSpec>) -> HarnessArgs {
+    let mut o = h.clone();
+    let Some(s) = spec else { return o };
+    if let Some(l) = &s.ledger {
+        o.ledger = o.ledger.or(Some(l.mode));
+        o.ledger_k = o.ledger_k.or(l.k);
+        o.ledger_k_doc = o.ledger_k_doc.or(l.k_doc);
+        o.ledger_hops = o.ledger_hops.or(l.hops);
+        o.ledger_min_chars = o.ledger_min_chars.or(l.min_chars);
+        o.ledger_min_score = o.ledger_min_score.or(l.min_score);
+        o.ledger_supersede = o.ledger_supersede.or(l.supersede);
+    }
+    if o.tools.is_none() {
+        o.tools = s.tools.clone();
+    }
+    o.mem_k = o.mem_k.or(s.mem_k);
+    o
+}
+
 fn harness_choice(h: &HarnessArgs, spec: Option<&HarnessSpec>, default_keep: bool) -> (bool, bool) {
     let tool = if h.library_tool { true } else if h.no_library_tool { false } else { spec.map(|s| s.library_tool).unwrap_or(false) };
     let keep = if h.keep_reasoning { true } else if h.client_reasoning { false } else { spec.map(|s| s.keep_reasoning).unwrap_or(default_keep) };
@@ -218,7 +239,8 @@ pub fn build_px(upstream: String, lib: Option<(Arc<engram::Engram>, Vec<String>)
     px.library_tool = ts.library;
     px.max_steps = h.max_steps.max(1);
     px.max_body = h.max_body_mb.max(1) << 20;
-    px.mem_k = h.mem_k;
+    let mem_k = h.mem_k.unwrap_or(3);
+    px.mem_k = mem_k;
     // terrabeam's tools, decided once: the list is rendered near the start of the prompt and must not change per request
     px.tools = if ts.is_empty() { vec![] } else { libtools::openai_tools(ts) };
     px.history = keep.then(History::default);
@@ -230,8 +252,8 @@ pub fn build_px(upstream: String, lib: Option<(Arc<engram::Engram>, Vec<String>)
     if let Some(l) = &ledger {
         px.harness.push_str(&format!(";ledger={}:{}", serde_json::to_value(l.cfg.mode).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default(), l.cfg.k));
     }
-    if h.mem_k != 3 && px.mem.mode != memory::Mode::Off {
-        px.harness.push_str(&format!(";mem_k={}", h.mem_k));
+    if mem_k != 3 && px.mem.mode != memory::Mode::Off {
+        px.harness.push_str(&format!(";mem_k={mem_k}"));
     }
     px.ledger = ledger;
     if let Some(want) = spec.and_then(|s| s.id.as_deref()) {
@@ -248,7 +270,10 @@ pub async fn load_ledger(c: &reqwest::Client, home: &Path, h: &HarnessArgs, mem:
     let mem_rr = mem.mode != memory::Mode::Off && !h.no_mem_rerank;
     // --tools conversation needs the ledger, as a tool
     let conv_tool = h.tools.as_ref().is_some_and(|t| t.iter().any(|x| x.trim().eq_ignore_ascii_case("conversation")));
-    let mode = if h.ledger == ledger::Mode::Off && conv_tool { ledger::Mode::Tool } else { h.ledger };
+    let mode = match h.ledger.unwrap_or_default() {
+        ledger::Mode::Off if conv_tool => ledger::Mode::Tool,
+        m => m,
+    };
     if mode == ledger::Mode::Off && !mem_rr {
         return Ok(None);
     }
@@ -263,14 +288,20 @@ pub async fn load_ledger(c: &reqwest::Client, home: &Path, h: &HarnessArgs, mem:
     let x = Arc::new(x);
     if mem_rr {
         mem.set_reranker(x.clone());
-        eprintln!("terrabeam: memory recall re-ranked by the cross-encoder (k {})", h.mem_k);
+        eprintln!("terrabeam: memory recall re-ranked by the cross-encoder (k {})", h.mem_k.unwrap_or(3));
     }
     if mode == ledger::Mode::Off {
         return Ok(None);
     }
     let cfg = ledger::Cfg {
-        mode, k: h.ledger_k.max(1), k_doc: h.ledger_k_doc.max(1), min_chars: h.ledger_min_chars, min_score: h.ledger_min_score,
-        supersede: h.ledger_supersede, hops: h.ledger_hops.clamp(1, 3), ..Default::default()
+        mode,
+        k: h.ledger_k.unwrap_or(6).max(1),
+        k_doc: h.ledger_k_doc.unwrap_or(12).max(1),
+        min_chars: h.ledger_min_chars.unwrap_or(32768),
+        min_score: h.ledger_min_score.unwrap_or(0.0),
+        supersede: h.ledger_supersede.unwrap_or_default(),
+        hops: h.ledger_hops.unwrap_or(2).clamp(1, 3),
+        ..Default::default()
     };
     let l = ledger::Ledger::new(cfg, Some(Arc::new(e)), Some(x));
     eprintln!("terrabeam: session ledger {:?} (k {}, {}, requests from {} chars)", l.cfg.mode, l.cfg.k, l.retrievers(), l.cfg.min_chars);
@@ -430,6 +461,8 @@ pub async fn run(a: RunArgs) -> Result<()> {
         library_tool: id.contains("tool=library"),
         keep_reasoning: !id.contains("reasoning=client"),
         id: Some(id),
+        // the model's ledger / tools / memory settings carry over
+        ..m.harness.clone().unwrap_or_default()
     });
     if a.dry_run {
         let spec = m.engram.clone().unwrap_or_default();
@@ -527,8 +560,10 @@ pub async fn run(a: RunArgs) -> Result<()> {
         Some((n, _, _)) => format!("{} ({} + {n})", m.name, q.name),
         None => format!("{} ({})", m.name, q.name),
     };
-    let ledger = load_ledger(&c, &home, &a.harness, &mem).await?;
-    let px = Arc::new(build_px(upstream, lib, format, k, label, mem, &a.harness, adapter_harness.as_ref().or(m.harness.as_ref()), true, ledger)?);
+    let spec = adapter_harness.as_ref().or(m.harness.as_ref());
+    let hh = with_spec(&a.harness, spec);
+    let ledger = load_ledger(&c, &home, &hh, &mem).await?;
+    let px = Arc::new(build_px(upstream, lib, format, k, label, mem, &hh, spec, true, ledger)?);
     let res = serve_px(px, &a.host, a.port, Some(&mut child)).await;
     child.kill().await.ok(); // also on SIGTERM: a stopped runner must not leave its llama-server behind
     res
@@ -846,5 +881,33 @@ mod private_upstream_tests {
                   "https://example.com:8443/v1", "http://[2001:db8::1]:80"] {
             assert!(!p(u), "{u} should be remote");
         }
+    }
+}
+
+#[cfg(test)]
+mod spec_tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct T {
+        #[command(flatten)]
+        h: HarnessArgs,
+    }
+
+    #[test]
+    fn manifest_harness_fills_what_flags_leave_open() {
+        let spec: HarnessSpec = serde_json::from_value(serde_json::json!({
+            "ledger": {"mode": "auto", "k": 8, "hops": 3}, "tools": ["conversation"], "mem_k": 5})).unwrap();
+        let none = T::parse_from(["t"]).h;
+        let o = with_spec(&none, Some(&spec));
+        assert_eq!(o.ledger, Some(ledger::Mode::Auto));
+        assert_eq!((o.ledger_k, o.ledger_hops, o.ledger_k_doc, o.mem_k), (Some(8), Some(3), None, Some(5)));
+        assert_eq!(o.tools.as_deref(), Some(&["conversation".to_string()][..]));
+        let flags = T::parse_from(["t", "--ledger", "off", "--ledger-k", "4", "--tools", "library"]).h;
+        let o = with_spec(&flags, Some(&spec));
+        assert_eq!((o.ledger, o.ledger_k), (Some(ledger::Mode::Off), Some(4)), "flags win");
+        assert_eq!(o.tools.as_deref(), Some(&["library".to_string()][..]));
+        assert!(with_spec(&none, None).ledger.is_none());
     }
 }

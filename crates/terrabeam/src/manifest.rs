@@ -109,6 +109,33 @@ pub struct HarnessSpec {
     /// give earlier reasoning back to the model when clients drop it (default on)
     #[serde(default = "yes")]
     pub keep_reasoning: bool,
+    /// the session ledger this model is served with (flags override each field)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger: Option<LedgerSpec>,
+    /// terrabeam's tools offered to the model: library, memory, conversation
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<String>>,
+    /// memory notes recalled per request
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_k: Option<usize>,
+}
+
+/// `harness.ledger` in tablinum.json, e.g. {"mode": "auto", "k": 6, "k_doc": 12, "hops": 2}.
+#[derive(Clone, Debug, Deserialize, Serialize, Default)]
+pub struct LedgerSpec {
+    pub mode: crate::ledger::Mode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k_doc: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hops: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_chars: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_score: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersede: Option<crate::ledger::Supersede>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
