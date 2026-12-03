@@ -393,7 +393,8 @@ impl Ledger {
         turns.len() - i
     }
 
-    /// Index the conversation (incrementally) and return the excerpts that answer `question`. `turns` = [`turns_of`].
+    /// Index the conversation (incrementally) and return the excerpts that answer `question`. `turns` = [`turns_of`], plus
+    /// the body of a long last user message as a [`Role::Doc`] turn (then retrieval takes `k_doc` excerpts and `hops` hops).
     pub fn recall(&self, key: &str, turns: &[(Role, u32, &str)], messages: u32, question: &str, k: usize) -> Recall {
         let sess = self.session(key);
         let mut s = sess.lock().unwrap();
@@ -406,12 +407,13 @@ impl Ledger {
             out.recall_ms = t1.elapsed().as_millis() as u64;
             return out;
         }
-        out.hits = self.search(&s, question, k);
+        let doc = turns.last().is_some_and(|t| t.0 == Role::Doc);
+        out.hits = self.search(&s, question, if doc { self.cfg.k_doc } else { k }, if doc { self.cfg.hops } else { 1 });
         out.recall_ms = t1.elapsed().as_millis() as u64;
         out
     }
 
-    fn search(&self, s: &Sess, question: &str, k: usize) -> Vec<Excerpt> {
+    fn search(&self, s: &Sess, question: &str, k: usize, hops: usize) -> Vec<Excerpt> {
         let mut a = memindex::analyzer();
         let subs = sub_questions(question);
         let per = (k / subs.len()).max(2);
@@ -455,6 +457,19 @@ impl Ledger {
         let mut sel: Vec<(f32, u32)> = best.into_iter().map(|(d, x)| (x, d)).collect();
         sel.sort_by(|x, y| y.0.total_cmp(&x.0));
         sel.truncate(k.max(1));
+        // further hops (documents): the entities of the best hits ("Daniel" in "Daniel picked up the football") lead to the facts
+        // about them ("Daniel went to the kitchen"); a candidate is scored together with the hit that led to it
+        for _ in 1..hops.clamp(1, 3) {
+            let found = self.hop(s, &subs, &sel, k, max_ord, &mut a);
+            if found.is_empty() {
+                break;
+            }
+            for (x, d) in found {
+                if !sel.iter().any(|y| y.1 == d) {
+                    sel.push((x, d));
+                }
+            }
+        }
         // updates: for each selected user statement, a later restatement of it (BM25 over its words, later chunks only)
         let mut extra: Vec<(f32, u32)> = vec![];
         if self.cfg.supersede != Supersede::Off {
@@ -498,11 +513,87 @@ impl Ledger {
             }
         }
         // budget: drop the lowest-scoring excerpts until they fit
-        while hits.iter().map(|h| h.text.len()).sum::<usize>() > self.cfg.max_chars && hits.len() > 1 {
+        let budget = self.cfg.max_chars.max(k * 350);
+        while hits.iter().map(|h| h.text.len()).sum::<usize>() > budget && hits.len() > 1 {
             let (w, _) = hits.iter().enumerate().min_by(|x, y| x.1.score.total_cmp(&y.1.score)).unwrap();
             hits.remove(w);
         }
         hits
+    }
+}
+
+/// Capitalised words of a text that are not at the start of a sentence-ish position and not common words: entity names.
+fn entities(t: &str, skip: &HashSet<String>) -> Vec<String> {
+    const COMMON: &[&str] = &["The", "A", "An", "I", "It", "He", "She", "They", "We", "You", "In", "On", "At", "And", "But", "Then", "This", "That", "There", "Quick", "Update", "Please", "What", "Where", "Who", "When", "Which", "How", "Why", "Is", "Was", "My", "Our", "Your", "His", "Her", "Their"];
+    let mut out: Vec<String> = vec![];
+    for w in t.split(|c: char| !c.is_alphanumeric() && c != '-') {
+        let mut ch = w.chars();
+        let Some(f) = ch.next() else { continue };
+        if !f.is_uppercase() || w.len() < 2 || COMMON.contains(&w) || skip.contains(&w.to_lowercase()) || out.iter().any(|x| x == w) {
+            continue;
+        }
+        out.push(w.to_string());
+    }
+    out
+}
+
+impl Ledger {
+    /// One retrieval hop from the current selection: bridge entities of its two best hits, candidates by BM25 over question +
+    /// entity words (and the static embedding of the same), scored by the cross-encoder on "bridge hit + candidate".
+    fn hop(&self, s: &Sess, subs: &[String], sel: &[(f32, u32)], k: usize, max_ord: f32, a: &mut memindex::TextAnalyzer) -> Vec<(f32, u32)> {
+        let qwords: HashSet<String> = subs.iter().flat_map(|q| q.split(|c: char| !c.is_alphanumeric()).map(|w| w.to_lowercase())).collect();
+        let mut best: Vec<(f32, u32)> = vec![];
+        for &(_, b) in sel.iter().take(2) {
+            let bt = s.text(&s.chunks[b as usize]);
+            let ents = entities(bt, &qwords);
+            if ents.is_empty() {
+                continue;
+            }
+            for sq in subs {
+                let q2 = format!("{sq} {}", ents.join(" "));
+                let qt = memindex::terms(a, &q2);
+                let mut cand: Vec<u32> = s.ix.bm25(&qt, CAND, |d| !sel.iter().any(|y| y.1 == d)).into_iter().map(|x| x.1).collect();
+                if let Some(e) = &self.embed {
+                    if let Ok(qv) = e.embed(&q2) {
+                        for (_, d) in s.ix.dense(&qv, CAND, |d| !sel.iter().any(|y| y.1 == d)) {
+                            if !cand.contains(&d) {
+                                cand.push(d);
+                            }
+                        }
+                    }
+                }
+                // entity words must appear in the candidate: a hop follows the entity, not the topic
+                let ents_l: Vec<String> = ents.iter().map(|e| e.to_lowercase()).collect();
+                cand.retain(|&d| {
+                    let t = s.text(&s.chunks[d as usize]).to_lowercase();
+                    ents_l.iter().any(|e| t.split(|c: char| !c.is_alphanumeric() && c != '-').any(|w| w == e))
+                });
+                if cand.is_empty() {
+                    continue;
+                }
+                let scored: Vec<(f32, u32)> = match &self.ce {
+                    Some(ce) => {
+                        let pairs: Vec<String> = cand.iter().map(|&d| format!("{bt} {}", s.text(&s.chunks[d as usize]))).collect();
+                        let refs: Vec<&str> = pairs.iter().map(|p| p.as_str()).collect();
+                        match ce.score(sq, &refs) {
+                            Ok(sc) => cand.iter().zip(sc).filter(|(_, x)| *x >= self.cfg.min_score).map(|(&d, x)| (x, d)).collect(),
+                            Err(_) => vec![],
+                        }
+                    }
+                    None => cand.iter().map(|&d| (1.0, d)).collect(),
+                };
+                for (x, d) in scored {
+                    let x = x + 0.5 * s.chunks[d as usize].ord as f32 / max_ord;
+                    match best.iter_mut().find(|y| y.1 == d) {
+                        Some(y) => y.0 = y.0.max(x),
+                        None => best.push((x, d)),
+                    }
+                }
+            }
+        }
+        best.sort_by(|x, y| y.0.total_cmp(&x.0));
+        best.truncate((k / 2).max(2));
+        best
     }
 }
 
@@ -613,6 +704,33 @@ mod tests {
         let tr: Vec<(Role, u32, &str)> = t.iter().map(|(r, i, s)| (*r, *i, s.as_str())).collect();
         let r = l.recall("q", &tr, m.len() as u32, "What is the secret xylophone code?", 6);
         assert!(r.hits.iter().all(|h| !h.text.contains("xylophone")));
+    }
+
+    #[test]
+    fn hops_from_an_entity_to_its_facts_in_a_document() {
+        let l = Ledger::new(Cfg { mode: Mode::Auto, hops: 2, k_doc: 6, ..Cfg::default() }, None, None);
+        let noise = "The old ship creaked as the wind rose over the harbour and the gulls wheeled overhead. ";
+        let mut body = String::new();
+        for i in 0..400 {
+            body.push_str(noise);
+            match i {
+                50 => body.push_str("Daniel picked up the football. "),
+                120 => body.push_str("Sandra went to the garden. "),
+                300 => body.push_str("Daniel went to the kitchen. "),
+                _ => {}
+            }
+        }
+        let turns = vec![(Role::Doc, 0u32, body.as_str())];
+        let r = l.recall("d", &turns, 1, "Where is the football?", 6);
+        let texts = r.hits.iter().map(|h| h.text.clone()).collect::<Vec<_>>().join(" | ");
+        assert!(texts.contains("Daniel picked up the football"), "{texts}");
+        assert!(texts.contains("Daniel went to the kitchen"), "hop 2 follows Daniel: {texts}");
+        assert!(!texts.contains("Sandra"), "{texts}");
+        assert!(r.hits.windows(2).all(|w| w[0].ord <= w[1].ord), "document order");
+        assert!(as_passages(&r)[0].starts_with("From the text above (sentence "));
+        let one = Ledger::new(Cfg { mode: Mode::Auto, hops: 1, k_doc: 6, ..Cfg::default() }, None, None);
+        let r1 = one.recall("d", &turns, 1, "Where is the football?", 6);
+        assert!(!r1.hits.iter().any(|h| h.text.contains("kitchen")), "one hop does not reach it");
     }
 
     #[test]

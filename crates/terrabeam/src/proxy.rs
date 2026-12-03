@@ -13,7 +13,7 @@
 use crate::assemble::{Assembled, SseReader};
 use crate::history::{History, Lru};
 use crate::record::{Exchange, Recorder};
-use crate::{env, inject, ledger, libtools, memory};
+use crate::{env, history, inject, ledger, libtools, memory};
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path as AxPath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -54,6 +54,19 @@ pub struct Px {
     pub tools: Vec<Value>,
     /// session ledger (long-conversation working memory), when on
     pub ledger: Option<Arc<ledger::Ledger>>,
+    /// what was injected into recent long user turns (key: conversation + original text), put back when a client re-sends
+    /// such a turn earlier in a later request, so its cached prefix stays identical
+    pub sticky: Mutex<VecDeque<(u64, Arc<String>)>>,
+}
+
+const STICKY_CAP: usize = 4;
+
+fn sticky_key(scope: &str, text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    scope.hash(&mut h);
+    text.hash(&mut h);
+    h.finish()
 }
 
 impl Px {
@@ -61,7 +74,7 @@ impl Px {
         Px {
             upstream, http: http_client(), eg, tables, format, k, model, mem, mem_k: 3, history: None, recorder: None,
             library_tool: false, max_steps: 6, harness: String::new(), cache: Mutex::new((HashMap::new(), VecDeque::new())),
-            max_body: 256 << 20, tools: vec![], ledger: None,
+            max_body: 256 << 20, tools: vec![], ledger: None, sticky: Mutex::new(VecDeque::new()),
         }
     }
 }
@@ -266,7 +279,12 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
             if msgs.iter().map(content_len).sum::<usize>() >= lg.cfg.min_chars {
                 let key = format!("{user}|{session}");
                 let rec = tokio::task::block_in_place(|| {
-                    let t = ledger::turns_of(msgs, i);
+                    let mut t = ledger::turns_of(msgs, i);
+                    // a long last turn is a pasted document: its body is indexed too (document mode)
+                    let (start, _) = inject::question_of(&text);
+                    if start > 0 {
+                        t.push((ledger::Role::Doc, i as u32, text[..start].to_string()));
+                    }
                     let tr: Vec<(ledger::Role, u32, &str)> = t.iter().map(|(r, j, s)| (*r, *j, s.as_str())).collect();
                     lg.recall(&key, &tr, msgs.len() as u32, &q, lg.cfg.k)
                 });
@@ -293,8 +311,32 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
         let mut srcs: Vec<inject::Src> = conv.iter().map(|t| inject::Src { table: "conversation", title: "", text: t }).collect();
         srcs.extend(note_texts.iter().map(|t| inject::Src { table: "memory", title: "", text: t }));
         srcs.extend(hits.iter().map(|h| inject::Src { table: &h.table, title: &h.passage.title, text: &h.passage.text }));
+        let scope = format!("{user}|{session}");
+        if let Some(msgs) = v.get_mut("messages").and_then(|m| m.as_array_mut()) {
+            // earlier long user turns get back exactly what was injected into them before
+            let st = px.sticky.lock().unwrap();
+            if !st.is_empty() {
+                for j in 0..i {
+                    if msgs[j]["role"] == "user" && content_len(&msgs[j]) > inject::LONG {
+                        let key = sticky_key(&scope, &history::text_of(&msgs[j]));
+                        if let Some((_, inj)) = st.iter().find(|(k, _)| *k == key) {
+                            inject::replace_text(msgs, j, inj.to_string());
+                        }
+                    }
+                }
+            }
+        }
         if !srcs.is_empty() {
             let new = inject::compose(px.format, &text, &srcs, &inject::new_nonce());
+            if text.len() > inject::LONG {
+                let mut st = px.sticky.lock().unwrap();
+                let key = sticky_key(&scope, &text);
+                st.retain(|(k, _)| *k != key);
+                st.push_back((key, Arc::new(new.clone())));
+                while st.len() > STICKY_CAP {
+                    st.pop_front();
+                }
+            }
             if let Some(msgs) = v.get_mut("messages").and_then(|m| m.as_array_mut()) {
                 inject::replace_text(msgs, i, new);
             }
