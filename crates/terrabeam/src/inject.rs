@@ -27,6 +27,60 @@ pub struct Src<'a> {
     pub text: &'a str,
 }
 
+/// A user message longer than this (bytes) is a pasted document plus a question: only its tail is the question, and passages
+/// are appended after the document instead of replacing the message (see [`compose`]).
+pub const LONG: usize = 16_000;
+
+/// (byte offset where the question starts, the question). A short message is all question. In a long one the question is the
+/// text after the last blank line when that is at most 2000 bytes, else the last ~1000 bytes cut after a sentence end.
+pub fn question_of(text: &str) -> (usize, &str) {
+    if text.len() <= LONG {
+        return (0, text);
+    }
+    let t = text.trim_end();
+    if let Some(i) = t.rfind("\n\n") {
+        let tail = &t[i + 2..];
+        if !tail.trim().is_empty() && tail.len() <= 2000 {
+            return (i + 2, tail);
+        }
+    }
+    let mut start = t.len().saturating_sub(1000);
+    while !t.is_char_boundary(start) {
+        start += 1;
+    }
+    let cut = t[start..].find(['.', '!', '?', '\n']).map(|j| start + j + 1).filter(|&c| c < t.len()).unwrap_or(start);
+    let s = cut + (t[cut..].len() - t[cut..].trim_start().len());
+    (s, &t[s..])
+}
+
+/// The new text of the last user turn with `srcs`. A short turn is rewritten as before ([`render`] with the whole turn as the
+/// question). A long turn keeps its body byte for byte and gets the block + its question appended after it, so the prompt up
+/// to the end of the body stays identical between requests (llama.cpp can then reuse its cache for hybrid models, whose
+/// recurrent state cannot be rewound to an arbitrary point).
+pub fn compose(format: Format, text: &str, srcs: &[Src], nonce: &str) -> String {
+    let (start, tail) = question_of(text);
+    if start == 0 {
+        return render(format, text, srcs, nonce);
+    }
+    format!("{}{}", &text[..start], render(format, tail, srcs, nonce))
+}
+
+/// A block this proxy (or Rig Chat) already put into the text: at the start of a short turn, or in the last 64 KB of a long one.
+pub fn is_injected(t: &str) -> bool {
+    if t.starts_with(V1_HEAD) || t.starts_with(SOURCES_HEAD) {
+        return true;
+    }
+    if t.len() <= LONG {
+        return false;
+    }
+    let mut s = t.len().saturating_sub(64 << 10);
+    while !t.is_char_boundary(s) {
+        s += 1;
+    }
+    let w = &t[s..];
+    w.contains(&format!("\n\n{V1_HEAD}")) || w.contains(&format!("\n\n{SOURCES_HEAD}"))
+}
+
 /// Index of the last user message, if it has not been injected already. Tool results and assistant turns AFTER it are fine:
 /// in an agent loop every call of the turn re-sends that user message, and it gets the same passages each time.
 pub fn last_user(messages: &[Value]) -> Option<(usize, String)> {
@@ -41,7 +95,7 @@ pub fn last_user(messages: &[Value]) -> Option<(usize, String)> {
             .join("\n"),
         _ => return None,
     };
-    if t.trim().is_empty() || t.starts_with(V1_HEAD) || t.starts_with(SOURCES_HEAD) {
+    if t.trim().is_empty() || is_injected(&t) {
         return None;
     }
     Some((i, t))
@@ -136,6 +190,28 @@ rule or case does not answer it: then rely on your own knowledge, or say you don
         assert!(last_user(inj.as_array().unwrap()).is_none());
         let none = serde_json::json!([{"role": "system", "content": "s"}]);
         assert!(last_user(none.as_array().unwrap()).is_none());
+    }
+
+    #[test]
+    fn long_turns_keep_their_body_and_get_the_block_after_it() {
+        let body = "Mary went to the kitchen. ".repeat(1000);
+        let text = format!("{body}\n\nQuestion: Where is Mary?\nAnswer the question with a single word.");
+        let (start, q) = question_of(&text);
+        assert_eq!(q, "Question: Where is Mary?\nAnswer the question with a single word.");
+        assert_eq!(&text[..start], format!("{body}\n\n"));
+        let s = [Src { table: "t", title: "", text: "Mary went to the kitchen." }];
+        let out = compose(Format::Tablinum, &text, &s, "");
+        assert!(out.starts_with(&text[..start]), "the body is a byte-identical prefix");
+        assert!(out.ends_with("Question: Question: Where is Mary?\nAnswer the question with a single word."));
+        assert!(is_injected(&out) && !is_injected(&text));
+        let msgs = serde_json::json!([{"role": "user", "content": out}]);
+        assert!(last_user(msgs.as_array().unwrap()).is_none(), "an appended block counts as injected");
+        // short turns: unchanged behaviour
+        assert_eq!(question_of("Who?"), (0, "Who?"));
+        assert_eq!(compose(Format::Tablinum, "Who?", &s, ""), render(Format::Tablinum, "Who?", &s, ""));
+        // no blank line near the end: the last sentence(s)
+        let run_on = format!("{}What colour is the sky?", "x ".repeat(9000) + ". ");
+        assert_eq!(question_of(&run_on).1, "What colour is the sky?");
     }
 
     #[test]

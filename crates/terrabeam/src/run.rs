@@ -6,7 +6,7 @@
 
 use crate::history::History;
 use crate::record::Recorder;
-use crate::{fetch, hw, inject, manifest::{EngramSpec, HarnessSpec, Manifest, Quant}, memory, packs, proxy};
+use crate::{fetch, hw, inject, libtools, manifest::{EngramSpec, HarnessSpec, Manifest, Quant}, memory, packs, proxy};
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -88,6 +88,9 @@ pub struct HarnessArgs {
     /// only, never uploaded; exchanges that used health tables are skipped)
     #[arg(long, value_name = "DIR")]
     pub record: Option<PathBuf>,
+    /// largest request body the proxy accepts, in MiB (a 3M-token conversation is ~12 MB of JSON)
+    #[arg(long, default_value_t = 256)]
+    pub max_body_mb: usize,
 }
 
 #[derive(clap::Args, Clone, Debug)]
@@ -169,6 +172,9 @@ pub fn build_px(upstream: String, lib: Option<(Arc<engram::Engram>, Vec<String>)
     let mut px = proxy::Px::new(upstream, eg, tables, format, k, model, mem);
     px.library_tool = tool && has_lib;
     px.max_steps = h.max_steps.max(1);
+    px.max_body = h.max_body_mb.max(1) << 20;
+    // terrabeam's tools, decided once: the list is rendered near the start of the prompt and must not change per request
+    px.tools = if px.library_tool { libtools::openai_tools(px.mem.mode) } else { vec![] };
     px.history = keep.then(History::default);
     px.recorder = match &h.record {
         Some(d) => Some(Recorder::open(d.clone()).with_context(|| format!("--record {}", d.display()))?),
@@ -398,6 +404,7 @@ pub async fn run(a: RunArgs) -> Result<()> {
     if let Some((_, f, scale)) = &adapter {
         args.extend(["--lora-scaled".into(), format!("{}:{scale}", f.to_string_lossy())]);
     }
+    args.extend(long_ctx_args(a.ctx.unwrap_or(m.context), h.ram_mib, &a.extra));
     args.extend(a.extra.iter().cloned());
     let logf = home.join("logs");
     std::fs::create_dir_all(&logf)?;
@@ -434,6 +441,25 @@ pub async fn run(a: RunArgs) -> Result<()> {
     let res = serve_px(px, &a.host, a.port, Some(&mut child)).await;
     child.kill().await.ok(); // also on SIGTERM: a stopped runner must not leave its llama-server behind
     res
+}
+
+/// llama-server options for a long context (> 256K), unless given after `--`: one slot (the whole context for one
+/// conversation, not split between parallel slots) and a host-RAM prompt cache large enough to keep a few long prompts.
+/// No `--cache-reuse`: hybrid (recurrent) models cannot shift their cache; llama.cpp reuses it only when a new prompt extends
+/// the cached one, or from its context checkpoints.
+fn long_ctx_args(ctx: u32, ram_mib: u64, extra: &[String]) -> Vec<String> {
+    let mut out = vec![];
+    if ctx <= 262_144 {
+        return out;
+    }
+    let has = |names: &[&str]| extra.iter().any(|x| names.contains(&x.as_str()) || names.iter().any(|n| x.starts_with(&format!("{n}="))));
+    if !has(&["-np", "--parallel"]) {
+        out.extend(["-np".to_string(), "1".to_string()]);
+    }
+    if !has(&["-cram", "--cache-ram"]) {
+        out.extend(["--cache-ram".to_string(), (ram_mib / 4).clamp(2048, 32768).to_string()]);
+    }
+    out
 }
 
 /// Where the model's files come from: a local folder/file or an HF repo.

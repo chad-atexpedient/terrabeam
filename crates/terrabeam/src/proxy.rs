@@ -1,7 +1,9 @@
 //! The OpenAI-compatible proxy shared by `run` (upstream = the llama-server it starts) and `proxy` (upstream = any server:
 //! Ollama, LM Studio, vLLM, llama.cpp, a cloud API). Per /v1/chat/completions request:
 //! 1. canonical history: assistant turns the client trimmed get their reasoning and hidden library steps back (history.rs);
-//! 2. recalled memory goes into the system prompt, engram passages into the last user message;
+//! 2. recalled memory and engram passages go into the last user message (never the system prompt or earlier turns: any change
+//!    before the last user turn makes llama.cpp re-read the whole prompt, which for a hybrid model with a 3M-token context
+//!    is a full re-prefill);
 //! 3. with the library tool on, the model may call `search_library` (and `remember` / `recall`) itself; terrabeam runs those
 //!    calls and continues, the client only ever sees its own tools;
 //! 4. the answer streams back; the exchange is remembered, stored as canonical history and, with --record, written to disk.
@@ -13,7 +15,7 @@ use crate::history::{History, Lru};
 use crate::record::{Exchange, Recorder};
 use crate::{env, inject, libtools, memory};
 use axum::body::Body;
-use axum::extract::{Path as AxPath, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Path as AxPath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -45,15 +47,26 @@ pub struct Px {
     /// the harness this proxy implements (see harness_id); sent as x-terrabeam-harness and recorded
     pub harness: String,
     pub cache: Lru<Vec<engram::Hit>>,
+    /// largest request body accepted (a 3M-token conversation is ~12 MB of JSON)
+    pub max_body: usize,
+    /// terrabeam's own tools, fixed for the life of the server so the tool list (rendered near the start of the prompt) never
+    /// changes between requests or loop steps
+    pub tools: Vec<Value>,
 }
 
 impl Px {
     pub fn new(upstream: String, eg: Option<Arc<engram::Engram>>, tables: Vec<String>, format: inject::Format, k: usize, model: String, mem: Arc<memory::Memory>) -> Px {
         Px {
-            upstream, http: reqwest::Client::new(), eg, tables, format, k, model, mem, mem_k: 3, history: None, recorder: None,
+            upstream, http: http_client(), eg, tables, format, k, model, mem, mem_k: 3, history: None, recorder: None,
             library_tool: false, max_steps: 6, harness: String::new(), cache: Mutex::new((HashMap::new(), VecDeque::new())),
+            max_body: 256 << 20, tools: vec![],
         }
     }
+}
+
+/// No overall timeout: prefilling a multi-million-token prompt can take hours on a small GPU.
+fn http_client() -> reqwest::Client {
+    reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).tcp_keepalive(Duration::from_secs(60)).build().unwrap_or_default()
 }
 
 /// Everything about the serving setup a model can be trained to: injection layout, passages per question, library tool,
@@ -72,6 +85,7 @@ pub fn harness_id(format: Option<inject::Format>, k: usize, library_tool: bool, 
 }
 
 pub fn router(px: Arc<Px>) -> Router {
+    let limit = px.max_body;
     Router::new()
         .route("/v1/chat/completions", post(chat))
         .route("/engram/search", get(search))
@@ -82,6 +96,7 @@ pub fn router(px: Arc<Px>) -> Router {
         .route("/env/grade", post(env::grade_h))
         .fallback(forward)
         .with_state(px)
+        .layer(DefaultBodyLimit::max(limit))
 }
 
 fn hdr<'a>(h: &'a HeaderMap, k: &str) -> Option<&'a str> {
@@ -98,16 +113,6 @@ fn who(h: &HeaderMap, body: &Value) -> (String, String) {
         hex::encode(&sha2::Sha256::digest(first.as_bytes())[..8])
     });
     (user, session)
-}
-
-fn add_system(msgs: &mut Vec<Value>, text: &str) {
-    match msgs.first_mut() {
-        Some(m) if m["role"] == "system" && m["content"].is_string() => {
-            let c = m["content"].as_str().unwrap_or_default().to_string();
-            m["content"] = Value::String(format!("{c}\n\n{text}"));
-        }
-        _ => msgs.insert(0, json!({"role": "system", "content": text})),
-    }
 }
 
 async fn health(State(px): State<Arc<Px>>) -> Json<Value> {
@@ -179,8 +184,11 @@ pub struct Fin {
     pub session: String,
     /// the question to remember (memory on)
     pub remember: Option<String>,
+    /// memory is on for this request (the remember / recall tools answer "off" otherwise)
+    pub mem_on: bool,
+    /// the request as the client sent it (Null unless recording)
     pub request: Value,
-    /// messages the model saw in its last call
+    /// messages the model saw in its last call (only kept when recording)
     pub sent: Vec<Value>,
     pub tools: Option<Value>,
     pub sources: Vec<String>,
@@ -222,7 +230,8 @@ impl Fin {
 async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
     let t0 = Instant::now();
     let Ok(mut v) = serde_json::from_slice::<Value>(&body) else { return send(&px, &headers, body.to_vec(), vec![], None).await };
-    let request = v.clone();
+    // a copy of the request only for the recorder: a long conversation is megabytes
+    let request = if px.recorder.is_some() { v.clone() } else { Value::Null };
     let flag = v.as_object_mut().and_then(|o| o.remove("engram"));
     let mflag = v.as_object_mut().and_then(|o| o.remove("memory"));
     let tflag = v.as_object_mut().and_then(|o| o.remove("library_tool"));
@@ -238,56 +247,56 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
             extra.push(("x-terrabeam-restored", n.to_string()));
         }
     }
-    let question = v["messages"].as_array().and_then(|m| inject::last_user(m)).map(|(_, q)| q);
     let mem_on = px.mem.mode != memory::Mode::Off && !is_off(&mflag, &mh);
-    if let (Some(q), Some(msgs)) = (question.clone(), v.get_mut("messages").and_then(|m| m.as_array_mut())) {
-        // memory is recalled first (it never sees retrieved passages). With the Tablinum layout the notes go in front of the
-        // library passages, where the model looks for answers; otherwise into the system prompt.
+    let lib_on = px.eg.is_some() && !is_off(&flag, &eh);
+    let last = v["messages"].as_array().and_then(|m| inject::last_user(m));
+    // the question: a short turn, or the tail of a long one (a pasted document + its question); no query sees the document
+    let question = last.as_ref().map(|(_, t)| inject::question_of(t).1.to_string());
+    if let (Some((i, text)), Some(q)) = (last, question.clone()) {
         let notes = if mem_on {
-            let ctx: Vec<String> = msgs.iter().map(|m| m["content"].to_string()).collect();
-            px.mem.recall(&user, &session, &q, &ctx, px.mem_k)
+            let msgs = v["messages"].as_array().map(|m| m.as_slice()).unwrap_or(&[]);
+            tokio::task::block_in_place(|| px.mem.recall(&user, &session, &q, &memory::ctx_hashes(msgs), px.mem_k))
         } else {
             vec![]
         };
         if !notes.is_empty() {
             extra.push(("x-terrabeam-memory", notes.len().to_string()));
         }
-        let mut notes_placed = false;
-        if let (Some(eg), false) = (px.eg.clone(), is_off(&flag, &eh)) {
-            if let Some((i, _)) = inject::last_user(msgs) {
-                if let Some(hits) = retrieve(&px, eg, q.clone(), px.k).await.filter(|h| !h.is_empty()) {
-                    let note_texts = if px.format == inject::Format::Tablinum { memory::as_passages(&notes) } else { vec![] };
-                    let mut srcs: Vec<inject::Src> = note_texts.iter().map(|t| inject::Src { table: "memory", title: "", text: t }).collect();
-                    srcs.extend(hits.iter().map(|h| inject::Src { table: &h.table, title: &h.passage.title, text: &h.passage.text }));
-                    inject::replace_text(msgs, i, inject::render(px.format, &q, &srcs, &inject::new_nonce()));
-                    sources = hits.iter().map(|h| format!("{}:{}", h.table, h.pid)).collect();
-                    notes_placed = !note_texts.is_empty();
-                }
+        let hits = match (&px.eg, lib_on) {
+            (Some(eg), true) => retrieve(&px, eg.clone(), q.clone(), px.k).await.unwrap_or_default(),
+            _ => vec![],
+        };
+        // memory first (the user's own earlier words, where a trained model looks for the answer; in the system prompt a
+        // library passage about some other landlord won over "my landlord lives in Tallinn"), then the library
+        let note_texts = memory::as_passages(&notes);
+        let mut srcs: Vec<inject::Src> = note_texts.iter().map(|t| inject::Src { table: "memory", title: "", text: t }).collect();
+        srcs.extend(hits.iter().map(|h| inject::Src { table: &h.table, title: &h.passage.title, text: &h.passage.text }));
+        if !srcs.is_empty() {
+            let new = inject::compose(px.format, &text, &srcs, &inject::new_nonce());
+            if let Some(msgs) = v.get_mut("messages").and_then(|m| m.as_array_mut()) {
+                inject::replace_text(msgs, i, new);
             }
-        }
-        if !notes.is_empty() && !notes_placed {
-            add_system(msgs, &memory::block(px.mem.mode, &notes));
+            sources = hits.iter().map(|h| format!("{}:{}", h.table, h.pid)).collect();
         }
     }
     if !sources.is_empty() {
         extra.push(("x-engram-sources", sources.join(",")));
     }
-    let tool_loop = px.library_tool && px.eg.is_some() && !is_off(&flag, &eh) && !is_off(&tflag, &th);
-    let mem_mode = if mem_on { px.mem.mode } else { memory::Mode::Off };
+    let tool_loop = px.library_tool && lib_on && !is_off(&tflag, &th);
     if tool_loop {
-        let ours = libtools::openai_tools(mem_mode);
         let have: Vec<String> = v["tools"].as_array().into_iter().flatten().filter_map(|t| t["function"]["name"].as_str().map(String::from)).collect();
         let mut tools = v["tools"].as_array().cloned().unwrap_or_default();
-        tools.extend(ours.into_iter().filter(|t| !have.iter().any(|h| Some(h.as_str()) == t["function"]["name"].as_str())));
+        tools.extend(px.tools.iter().filter(|t| !have.iter().any(|h| Some(h.as_str()) == t["function"]["name"].as_str())).cloned());
         v["tools"] = Value::Array(tools);
     }
     let fin = Fin {
-        px: px.clone(), user, session, remember: if mem_on { question } else { None }, request, sent: v["messages"].as_array().cloned().unwrap_or_default(),
+        px: px.clone(), user, session, remember: if mem_on { question } else { None }, mem_on, request,
+        sent: if px.recorder.is_some() { v["messages"].as_array().cloned().unwrap_or_default() } else { vec![] },
         tools: v.get("tools").cloned(), sources, hidden: vec![], steps: 1, t0,
     };
     if tool_loop {
         let stream = v["stream"].as_bool().unwrap_or(false);
-        return tool_loop_resp(px, headers, v, fin, mem_mode, stream, extra).await;
+        return tool_loop_resp(px, headers, v, fin, stream, extra).await;
     }
     let needs_fin = fin.remember.is_some() || px.history.is_some() || px.recorder.is_some();
     send(&px, &headers, serde_json::to_vec(&v).unwrap_or(body.to_vec()), extra, needs_fin.then_some(fin)).await
@@ -296,7 +305,7 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
 async fn forward(State(px): State<Arc<Px>>, req: Request) -> Response {
     let path = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or("/".into());
     let (method, headers) = (req.method().clone(), req.headers().clone());
-    let body = axum::body::to_bytes(req.into_body(), 64 << 20).await.unwrap_or_default();
+    let body = axum::body::to_bytes(req.into_body(), px.max_body).await.unwrap_or_default();
     match px.http.request(method, format!("{}{path}", px.upstream)).headers(clean(&headers)).body(body.to_vec()).send().await {
         Ok(r) => relay(r, vec![], None),
         Err(e) => (StatusCode::BAD_GATEWAY, format!("upstream: {e}")).into_response(),
@@ -395,7 +404,7 @@ fn split_calls(calls: &[Value], mem: memory::Mode) -> (Vec<Value>, Vec<Value>) {
 
 /// Run terrabeam's calls; returns the tool messages, sources and a one-line note per call (shown in the reasoning stream).
 async fn run_calls(px: &Px, calls: &[Value], fin: &Fin, mem: memory::Mode) -> (Vec<Value>, Vec<String>, Vec<String>) {
-    let ctx = libtools::Ctx { eg: px.eg.clone(), tables: &px.tables, mem: &px.mem, user: &fin.user, session: &fin.session, k: px.k };
+    let ctx = libtools::Ctx { eg: px.eg.clone(), tables: &px.tables, mem: &px.mem, user: &fin.user, session: &fin.session, k: px.k, mem_on: fin.mem_on };
     let (mut msgs, mut srcs, mut notes) = (vec![], vec![], vec![]);
     for tc in calls {
         let name = tc["function"]["name"].as_str().unwrap_or("");
@@ -408,19 +417,14 @@ async fn run_calls(px: &Px, calls: &[Value], fin: &Fin, mem: memory::Mode) -> (V
     (msgs, srcs, notes)
 }
 
-fn strip_our_tools(v: &mut Value, mem: memory::Mode) {
-    let empty = match v.get_mut("tools").and_then(|t| t.as_array_mut()) {
-        Some(ts) => {
-            ts.retain(|t| !libtools::is_ours(t["function"]["name"].as_str().unwrap_or(""), mem));
-            ts.is_empty()
-        }
-        None => false,
-    };
-    if empty {
-        if let Some(o) = v.as_object_mut() {
-            o.remove("tools");
-            o.remove("tool_choice");
-        }
+/// Last loop step: the model has to answer. When every tool in the request is terrabeam's, `tool_choice: "none"` forces that
+/// and leaves the tool list alone (llama.cpp renders tools whatever tool_choice says; removing them would change the prompt
+/// prefix and, for a hybrid model, force a full re-prefill). With client tools present everything stays as it is: the client's
+/// tools remain callable and any call of ours on this step is dropped.
+fn final_step(v: &mut Value, mem: memory::Mode) {
+    let all_ours = v["tools"].as_array().is_some_and(|ts| !ts.is_empty() && ts.iter().all(|t| libtools::is_ours(t["function"]["name"].as_str().unwrap_or(""), mem)));
+    if all_ours {
+        v["tool_choice"] = json!("none");
     }
 }
 
@@ -436,7 +440,8 @@ fn client_calls_event(base: &Value, calls: &[Value]) -> Value {
     e
 }
 
-async fn tool_loop_resp(px: Arc<Px>, headers: HeaderMap, mut v: Value, mut fin: Fin, mem: memory::Mode, stream: bool, extra: Vec<(&'static str, String)>) -> Response {
+async fn tool_loop_resp(px: Arc<Px>, headers: HeaderMap, mut v: Value, mut fin: Fin, stream: bool, extra: Vec<(&'static str, String)>) -> Response {
+    let mem = px.mem.mode;
     let mut b = Response::builder().status(StatusCode::OK);
     for (k, val) in &extra {
         if let Ok(val) = HeaderValue::from_str(val) {
@@ -466,8 +471,8 @@ async fn tool_loop_resp(px: Arc<Px>, headers: HeaderMap, mut v: Value, mut fin: 
     b.header("content-type", "text/event-stream").header("cache-control", "no-cache").body(Body::from_stream(body)).unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
 }
 
-/// The loop: call the model; if it only calls terrabeam's tools, run them and call again (at most `max_steps` calls; the last
-/// call is made without terrabeam's tools so it has to answer). Streaming: content and reasoning deltas go to the client as
+/// The loop: call the model; if it only calls terrabeam's tools, run them and call again (at most `max_steps` calls; on the
+/// last call the model has to answer, see [`final_step`]). Streaming: content and reasoning deltas go to the client as
 /// they come, tool-call deltas are held back. Returns (final JSON body for non-streaming, final assembled step, visible msg).
 async fn run_loop(px: &Px, headers: &HeaderMap, v: &mut Value, fin: &mut Fin, mem: memory::Mode, tx: Option<&tokio::sync::mpsc::Sender<Bytes>>) -> Result<(Value, Assembled, Value), (StatusCode, String)> {
     let stream = tx.is_some();
@@ -477,9 +482,11 @@ async fn run_loop(px: &Px, headers: &HeaderMap, v: &mut Value, fin: &mut Fin, me
     let mut base = json!({"object": "chat.completion.chunk"});
     for step in 1..=max {
         if step == max {
-            strip_our_tools(v, mem);
+            final_step(v, mem);
         }
-        fin.sent = v["messages"].as_array().cloned().unwrap_or_default();
+        if px.recorder.is_some() {
+            fin.sent = v["messages"].as_array().cloned().unwrap_or_default();
+        }
         fin.steps = step;
         let r = post_upstream(px, headers, serde_json::to_vec(&v).unwrap_or_default()).await.map_err(|e| (StatusCode::BAD_GATEWAY, format!("upstream: {e}")))?;
         if !r.status().is_success() {
@@ -582,4 +589,69 @@ async fn run_loop(px: &Px, headers: &HeaderMap, v: &mut Value, fin: &mut Fin, me
         return Ok((out, fa, visible));
     }
     Err((StatusCode::INTERNAL_SERVER_ERROR, "tool loop ended without an answer".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A ~21 MB conversation passes the proxy, and two questions on it reach the upstream with every message before the last
+    /// user turn identical (system prompt included): what llama.cpp needs to reuse its prompt cache instead of re-reading
+    /// the whole context. Recalled memory lands in the last user turn.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn big_requests_pass_and_only_the_last_user_turn_changes() {
+        let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let s2 = seen.clone();
+        let up = Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(move |body: Bytes| {
+                    let s2 = s2.clone();
+                    async move {
+                        s2.lock().unwrap().push(serde_json::from_slice(&body).unwrap());
+                        Json(json!({"choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]}))
+                    }
+                }),
+            )
+            .layer(DefaultBodyLimit::max(256 << 20));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ua = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, up).await.ok() });
+        let home = std::env::temp_dir().join(format!("tb-px-{}", std::process::id()));
+        let mem = Arc::new(memory::Memory::open(&home, memory::Mode::LongTerm));
+        mem.add("u", "earlier", "user", "My locker combination at the gym is 7208.");
+        let px = Arc::new(Px::new(format!("http://{ua}"), None, vec![], inject::Format::Tablinum, 3, "m".into(), mem));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pa = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, router(px)).await.ok() });
+        let big = "lorem ipsum dolor ".repeat(1_200_000);
+        let mk = |q: &str| json!({"messages": [{"role": "system", "content": "be brief"}, {"role": "user", "content": big},
+            {"role": "assistant", "content": "ok"}, {"role": "user", "content": q}]});
+        let c = reqwest::Client::new();
+        for q in ["What is my gym locker combination?", "Anything else?"] {
+            let r = c.post(format!("http://{pa}/v1/chat/completions")).header("x-user-id", "u").json(&mk(q)).send().await.unwrap();
+            assert!(r.status().is_success(), "{}", r.status());
+            r.text().await.unwrap();
+        }
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        let (a, b) = (seen[0]["messages"].as_array().unwrap(), seen[1]["messages"].as_array().unwrap());
+        assert_eq!(a[..3], b[..3], "everything before the last user turn is untouched");
+        assert_eq!(a[0]["content"], "be brief", "the system prompt is never edited");
+        let last = a[3]["content"].as_str().unwrap();
+        assert!(last.contains("7208") && last.ends_with("Question: What is my gym locker combination?"), "{last}");
+        std::fs::remove_dir_all(home).ok();
+    }
+
+    #[test]
+    fn final_step_keeps_the_tool_list() {
+        let tools = Value::Array(libtools::openai_tools(memory::Mode::Off));
+        let mut v = json!({"tools": tools.clone()});
+        final_step(&mut v, memory::Mode::Off);
+        assert_eq!(v["tools"], tools);
+        assert_eq!(v["tool_choice"], "none");
+        let mut c = json!({"tools": [{"type": "function", "function": {"name": "get_weather"}}, tools[0].clone()]});
+        final_step(&mut c, memory::Mode::Off);
+        assert!(c.get("tool_choice").is_none(), "client tools stay callable");
+    }
 }

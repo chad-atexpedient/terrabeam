@@ -97,7 +97,7 @@ async fn call(p: &Value, lib: &Arc<OnceCell<Result<Lib, String>>>, mem: &memory:
     if name == TABLES_TOOL {
         return Ok(text(if tables.is_empty() { "the library has no tables loaded".into() } else { tables.join("\n") }, false));
     }
-    let ctx = libtools::Ctx { eg, tables: &tables, mem, user: "default", session: "mcp", k: k_default };
+    let ctx = libtools::Ctx { eg, tables: &tables, mem, user: "default", session: "mcp", k: k_default, mem_on: true };
     let (out, err, _) = libtools::exec(name, &p["arguments"], &ctx).await;
     Ok(text(out, err))
 }

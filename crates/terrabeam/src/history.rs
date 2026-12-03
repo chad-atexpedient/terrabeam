@@ -13,19 +13,33 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
-const CAP: usize = 4096;
+/// Keys kept in total. Whole conversations are evicted, least recently used first, and never the one being written: dropping
+/// single old keys would make a long conversation's early turns revert to the client's trimmed form mid-history, which
+/// changes the prompt prefix (a full re-prefill for a hybrid model with a multi-million-token context).
+const CAP: usize = 262_144;
 
 /// insertion-ordered map with a size cap: (entries, keys oldest first)
 pub type Lru<V> = Mutex<(HashMap<String, V>, VecDeque<String>)>;
 
-pub struct History {
-    map: Lru<Vec<Value>>,
+#[derive(Default)]
+struct Scopes {
+    /// scope -> (key -> canonical messages)
+    map: HashMap<String, HashMap<String, Vec<Value>>>,
+    /// scopes, least recently used first
+    order: VecDeque<String>,
+    keys: usize,
 }
 
-impl Default for History {
-    fn default() -> Self {
-        History { map: Mutex::new((HashMap::new(), VecDeque::new())) }
+#[derive(Default)]
+pub struct History {
+    map: Mutex<Scopes>,
+}
+
+fn touch(order: &mut VecDeque<String>, scope: &str) {
+    if let Some(p) = order.iter().rposition(|s| s == scope) {
+        order.remove(p);
     }
+    order.push_back(scope.to_string());
 }
 
 fn norm(s: &str) -> String {
@@ -36,7 +50,7 @@ fn h(s: &str) -> String {
     hex::encode(&Sha256::digest(s.as_bytes())[..12])
 }
 
-fn text_of(m: &Value) -> String {
+pub(crate) fn text_of(m: &Value) -> String {
     match m.get("content") {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Array(p)) => p.iter().filter_map(|x| x.get("text").and_then(|t| t.as_str())).collect::<Vec<_>>().join("\n"),
@@ -68,26 +82,32 @@ impl History {
             return;
         }
         let mut g = self.map.lock().unwrap();
+        let g = &mut *g;
+        let sc = g.map.entry(scope.to_string()).or_default();
         for k in ks {
-            if g.0.insert(k.clone(), canonical.clone()).is_none() {
-                g.1.push_back(k);
+            if sc.insert(k, canonical.clone()).is_none() {
+                g.keys += 1;
             }
         }
-        while g.1.len() > CAP {
-            if let Some(old) = g.1.pop_front() {
-                g.0.remove(&old);
+        touch(&mut g.order, scope);
+        while g.keys > CAP && g.order.len() > 1 {
+            let Some(old) = g.order.pop_front() else { break };
+            if let Some(m) = g.map.remove(&old) {
+                g.keys -= m.len();
             }
         }
     }
 
     /// Replace each matching assistant message with its canonical messages. Returns how many were restored.
     pub fn restore(&self, scope: &str, msgs: &mut Vec<Value>) -> usize {
-        let g = self.map.lock().unwrap();
+        let mut g = self.map.lock().unwrap();
+        let g = &mut *g;
+        let Some(sc) = g.map.get(scope) else { return 0 };
         let mut out = Vec::with_capacity(msgs.len());
         let mut n = 0;
         for m in msgs.drain(..) {
             let is_asst = m.get("role").and_then(|r| r.as_str()) == Some("assistant");
-            let found = if is_asst { keys(scope, &m).iter().find_map(|k| g.0.get(k)).cloned() } else { None };
+            let found = if is_asst { keys(scope, &m).iter().find_map(|k| sc.get(k)).cloned() } else { None };
             match found {
                 Some(canon) => {
                     n += 1;
@@ -97,6 +117,9 @@ impl History {
             }
         }
         *msgs = out;
+        if n > 0 {
+            touch(&mut g.order, scope);
+        }
         n
     }
 }

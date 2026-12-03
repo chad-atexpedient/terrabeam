@@ -51,6 +51,8 @@ pub struct Ctx<'a> {
     pub user: &'a str,
     pub session: &'a str,
     pub k: usize,
+    /// memory is on for this request (the remember / recall tools stay listed either way, so the prompt prefix is stable)
+    pub mem_on: bool,
 }
 
 /// Run one tool call. Returns (result text, is_error, sources used as "table:pid").
@@ -72,6 +74,7 @@ pub async fn exec(name: &str, args: &Value, c: &Ctx<'_>) -> (String, bool, Vec<S
                 Err(e) => (format!("search failed: {e}"), true, vec![]),
             }
         }
+        REMEMBER | RECALL if !c.mem_on => ("memory is off for this request".into(), false, vec![]),
         REMEMBER => {
             let t = args["text"].as_str().unwrap_or("");
             if t.trim().is_empty() {
@@ -81,7 +84,7 @@ pub async fn exec(name: &str, args: &Value, c: &Ctx<'_>) -> (String, bool, Vec<S
             ("saved".into(), false, vec![])
         }
         RECALL => {
-            let notes = c.mem.recall(c.user, c.session, args["query"].as_str().unwrap_or(""), &[], 8);
+            let notes = c.mem.recall(c.user, c.session, args["query"].as_str().unwrap_or(""), &Default::default(), 8);
             (if notes.is_empty() { "no related notes".into() } else { notes.iter().map(|n| format!("- {}", n.text)).collect::<Vec<_>>().join("\n") }, false, vec![])
         }
         other => (format!("unknown tool: {other}"), true, vec![]),
