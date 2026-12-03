@@ -69,6 +69,24 @@ const WINDOW_CHARS_PER_TOKEN: usize = 2;
 /// First history message a sliding window of `wc` characters keeps of messages[first..last_user]. The start moves in blocks
 /// of wc/4 and only by whole messages, computed from the message sizes alone, so consecutive requests send the same prefix
 /// (the server's cache keeps working) until the history has grown by another block. wc = 0 keeps no history.
+/// Drop the oldest history so that what is left (before the last user turn `i`) fits `wt` tokens; the start moves in blocks
+/// at user-turn boundaries (see `window_start`) so consecutive requests keep a common prefix.
+fn apply_window(msgs: &mut Vec<Value>, i: usize, wt: usize, extra: &mut Vec<(&'static str, String)>) {
+    let first = usize::from(msgs.first().is_some_and(|m| m["role"] == "system"));
+    if i <= first {
+        return;
+    }
+    let chars: Vec<usize> = msgs.iter().map(content_len).collect();
+    let mut s = window_start(&chars, first, i, wt * WINDOW_CHARS_PER_TOKEN);
+    while s < i && msgs[s]["role"] != "user" {
+        s += 1;
+    }
+    if s > first {
+        msgs.drain(first..s);
+        extra.push(("x-terrabeam-window", format!("{} of {} history messages sent", i - s, i - first)));
+    }
+}
+
 pub fn window_start(chars: &[usize], first: usize, last_user: usize, wc: usize) -> usize {
     let total: usize = chars[first..last_user].iter().sum();
     if total <= wc {
@@ -407,27 +425,21 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
             }
             sources = hits.iter().map(|h| format!("{}:{}", h.table, h.pid)).collect();
         }
-        // sliding window: the ledger has indexed the whole conversation; upstream sees only its recent part
-        // header X-Ledger-Window: tokens ("64K"), "0" (excerpts only) or "off" (whole history); else the server's setting
-        let window = match hdr(&headers, "x-ledger-window").map(|w| w.trim().to_ascii_lowercase()) {
-            Some(w) if w == "0" => Some(0),
-            Some(w) => match crate::run::parse_ctx(&w) {
-                Ok(crate::run::CtxArg::Tokens(n)) => Some(n as usize),
-                _ => None,
-            },
-            None => px.ledger.as_ref().and_then(|l| l.cfg.window),
-        };
-        if let (Some(wt), Some(msgs)) = (window, v.get_mut("messages").and_then(|m| m.as_array_mut())) {
-            let first = usize::from(msgs.first().is_some_and(|m| m["role"] == "system"));
-            let chars: Vec<usize> = msgs.iter().map(content_len).collect();
-            let mut s = window_start(&chars, first, i, wt * WINDOW_CHARS_PER_TOKEN);
-            while s < i && msgs[s]["role"] != "user" {
-                s += 1;
-            }
-            if s > first {
-                msgs.drain(first..s);
-                extra.push(("x-terrabeam-window", format!("{} of {} history messages sent", i - s, i - first)));
-            }
+    }
+    // sliding window: the ledger has indexed the whole conversation; upstream sees only its recent part. It applies whether or
+    // not the ledger ran this turn (ledger off, or a last turn that already carries reference passages, e.g. an oracle run)
+    // header X-Ledger-Window: tokens ("64K"), "0" (excerpts only) or "off" (whole history); else the server's setting
+    let window = match hdr(&headers, "x-ledger-window").map(|w| w.trim().to_ascii_lowercase()) {
+        Some(w) if w == "0" => Some(0),
+        Some(w) => match crate::run::parse_ctx(&w) {
+            Ok(crate::run::CtxArg::Tokens(n)) => Some(n as usize),
+            _ => None,
+        },
+        None => px.ledger.as_ref().and_then(|l| l.cfg.window),
+    };
+    if let (Some(wt), Some(msgs)) = (window, v.get_mut("messages").and_then(|m| m.as_array_mut())) {
+        if let Some(i) = msgs.iter().rposition(|m| m.get("role").and_then(|r| r.as_str()) == Some("user")) {
+            apply_window(msgs, i, wt, &mut extra);
         }
     }
     if !sources.is_empty() {
@@ -869,6 +881,28 @@ mod tests {
         let last = a[3]["content"].as_str().unwrap();
         assert!(last.contains("7208") && last.ends_with("Question: What is my gym locker combination?"), "{last}");
         std::fs::remove_dir_all(home).ok();
+    }
+
+    #[test]
+    fn the_window_applies_when_the_last_turn_already_carries_passages() {
+        // an oracle run (or a client re-sending an injected turn) puts reference passages in the last user turn; the proxy
+        // does not search for such a turn, but the window must still trim the history or a long one overflows the server
+        let mut msgs = vec![json!({"role": "system", "content": "sys"})];
+        for k in 0..400 {
+            msgs.push(json!({"role": "user", "content": format!("turn {k} {}", "x".repeat(400))}));
+            msgs.push(json!({"role": "assistant", "content": "ok"}));
+        }
+        let last = format!("{}[1] Some passage.{}What is it?", inject::V1_HEAD, inject::V1_TAIL);
+        msgs.push(json!({"role": "user", "content": last}));
+        assert!(inject::last_user(&msgs).is_none(), "the ledger skips an already-injected turn");
+        let i = msgs.len() - 1;
+        let mut extra = vec![];
+        apply_window(&mut msgs, i, 4_096, &mut extra);
+        assert!(msgs.len() < 100, "history trimmed to the window: {} messages left", msgs.len());
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs[1]["role"], "user", "the window starts at a user turn");
+        assert!(msgs.last().unwrap()["content"].as_str().unwrap().ends_with("What is it?"));
+        assert!(extra.iter().any(|(k, _)| *k == "x-terrabeam-window"));
     }
 
     #[test]
