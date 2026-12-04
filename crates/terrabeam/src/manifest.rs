@@ -49,6 +49,23 @@ pub struct Manifest {
     /// LoRA adapters for this model, e.g. one per agent app (`terrabeam run <repo> --adapter opencode`)
     #[serde(default)]
     pub adapters: Vec<Adapter>,
+    /// tensor-name patterns llama-server keeps in system RAM on a GPU machine (`-ot <pattern>=CPU`), e.g. Qwen4's
+    /// 20B-parameter n-gram table (`per_layer_token_embd`): a lookup table read a few rows per token, so keeping it in RAM
+    /// costs little speed and frees most of a GPU. Each quant's `host_bytes` says how much of its file this is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_tensors: Vec<String>,
+    /// vision projector for image input (`--mmproj`); `--no-vision` leaves it out
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mmproj: Option<FileSpec>,
+}
+
+/// A file in the model repo with its size and, when known, its SHA-256.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct FileSpec {
+    pub file: String,
+    pub bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Default)]
@@ -200,10 +217,24 @@ pub struct Quant {
     /// false = only on request (--quant), e.g. BF16 when Q8_0 has the same KLD at half the size
     #[serde(default = "yes")]
     pub auto: bool,
+    /// bytes of this file in the manifest's `host_tensors` (kept in system RAM on a GPU machine, so not counted against VRAM)
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub host_bytes: u64,
+}
+
+impl Quant {
+    /// bytes that go to the GPU(s) when the manifest's host tensors stay in RAM
+    pub fn gpu_bytes(&self) -> u64 {
+        self.bytes.saturating_sub(self.host_bytes)
+    }
 }
 
 fn yes() -> bool {
     true
+}
+
+fn is_zero(x: &u64) -> bool {
+    *x == 0
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

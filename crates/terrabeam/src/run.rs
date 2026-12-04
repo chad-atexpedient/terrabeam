@@ -6,7 +6,7 @@
 
 use crate::history::History;
 use crate::record::Recorder;
-use crate::{fetch, hw, inject, ledger, libtools, manifest::{EngramSpec, HarnessSpec, Manifest, Quant}, memory, packs, proxy};
+use crate::{fetch, hw, inject, ledger, libtools, manifest::{EngramSpec, FileSpec, HarnessSpec, Manifest, Quant}, memory, packs, proxy};
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -19,7 +19,8 @@ const EMBED_REPO: (&str, &str) = ("sentence-transformers/static-retrieval-mrl-en
 const EMBED_FILES: &[&str] = &["0_StaticEmbedding/tokenizer.json", "0_StaticEmbedding/model.safetensors"];
 const CE_REPO: (&str, &str) = ("cross-encoder/ms-marco-MiniLM-L6-v2", "233902d25c440f23af6f7d6e94d2946bac0bee0a");
 const CE_FILES: &[&str] = &["config.json", "tokenizer.json", "onnx/model.onnx"];
-const DEFAULT_LLAMA_TAG: &str = "b12078";
+/// upstream release for manifests that pin none (any GGUF repo): b13002 runs Qwen4 (`qwen4exp`) and every flag terrabeam passes
+const DEFAULT_LLAMA_TAG: &str = "b13002";
 const DEFAULT_LLAMA_REPO: &str = "ggml-org/llama.cpp";
 /// Tablinum-Loop hierarchical table router (TBLR v1, 34 Tablinum-3 tables x 8 centroids x 256-d), pinned revision
 const ROUTER_REPO: (&str, &str) = ("tablinum/tablinum-loop", "3f51d9686bd123b7de8143c95c084e586ce3ae39");
@@ -156,6 +157,9 @@ pub struct RunArgs {
     /// do not use the MTP draft head
     #[arg(long)]
     pub no_mtp: bool,
+    /// do not load the vision projector (mmproj) even when the model has one
+    #[arg(long)]
+    pub no_vision: bool,
     /// a LoRA adapter from the model's manifest (e.g. one trained for your agent app)
     #[arg(long)]
     pub adapter: Option<String>,
@@ -522,6 +526,12 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
         let (tool, keep) = harness_choice(&a.harness, adapter_harness.as_ref().or(m.harness.as_ref()), true);
         println!("harness:  {}", proxy::harness_id((!a.lib.no_engram).then_some(format), k, if tool && !a.lib.no_engram { "library" } else { "none" }, keep));
         println!("context:  {} tokens{}", ctx, kv.as_deref().map(|k| format!(", {k} KV cache")).unwrap_or_default());
+        if let Some(ot) = host_ot(&m.host_tensors) {
+            println!("host RAM: -ot {ot} ({:.1} GB of {} in system RAM on a GPU machine)", q.host_bytes as f64 / 1e9, q.name);
+        }
+        if let Some(v) = m.mmproj.as_ref().filter(|_| !a.no_vision) {
+            println!("vision:   {} ({:.2} GB; --no-vision to leave it out)", v.file, v.bytes as f64 / 1e9);
+        }
         let hh = with_spec(&a.harness, adapter_harness.as_ref().or(m.harness.as_ref()));
         match hh.ledger.unwrap_or_default() {
             ledger::Mode::Off => println!("ledger:   off"),
@@ -542,6 +552,10 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
     let adapter = match &ad {
         Some(x) => Some((x.name.clone(), files.get_file(&x.file, Some(x.bytes), x.sha256.as_deref(), &c).await?, x.scale)),
         None => None,
+    };
+    let mmproj = match (&m.mmproj, a.no_vision || given(&["--mmproj", "-mm", "--no-mmproj"])) {
+        (Some(v), false) => Some(files.get_file(&v.file, Some(v.bytes), v.sha256.as_deref(), &c).await?),
+        _ => None,
     };
     let server = match &a.llama_server {
         Some(p) => p.clone(),
@@ -576,6 +590,12 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
     }
     if let Some((_, f, scale)) = &adapter {
         args.extend(["--lora-scaled".into(), format!("{}:{scale}", f.to_string_lossy())]);
+    }
+    if let Some(ot) = host_ot(&m.host_tensors).filter(|_| gpu && !given(&["-ot", "--override-tensor"])) {
+        args.extend(["-ot".into(), ot]);
+    }
+    if let Some(p) = &mmproj {
+        args.extend(["--mmproj".into(), p.to_string_lossy().into()]);
     }
     if let Some(kv) = kv.as_deref().filter(|_| extra_kv.is_none()) {
         args.extend(["-ctk".into(), kv.into(), "-ctv".into(), kv.into()]);
@@ -623,6 +643,11 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
     let res = serve_px(px, &a.host, a.port, Some(&mut child)).await;
     child.kill().await.ok(); // also on SIGTERM: a stopped runner must not leave its llama-server behind
     res
+}
+
+/// `-ot` value that keeps the manifest's host tensors in system RAM ("pat1=CPU,pat2=CPU"); None when there are none.
+fn host_ot(patterns: &[String]) -> Option<String> {
+    (!patterns.is_empty()).then(|| patterns.iter().map(|p| format!("{p}=CPU")).collect::<Vec<_>>().join(","))
 }
 
 /// llama-server options for a long context (> 256K), unless given after `--`: one slot (the whole context for one
@@ -697,7 +722,7 @@ async fn resolve_model(c: &reqwest::Client, home: &Path, a: &RunArgs) -> Result<
     let p = Path::new(&a.model);
     if p.is_file() && a.model.ends_with(".gguf") {
         let name = p.file_stem().unwrap().to_string_lossy().to_string();
-        let q = Quant { name: quant_of(&name).unwrap_or("local".into()), file: p.file_name().unwrap().to_string_lossy().into(), bytes: std::fs::metadata(p)?.len(), sha256: None, auto: true };
+        let q = Quant { name: quant_of(&name).unwrap_or("local".into()), file: p.file_name().unwrap().to_string_lossy().into(), bytes: std::fs::metadata(p)?.len(), sha256: None, auto: true, host_bytes: 0 };
         return Ok((generic_manifest(&name, vec![q]), Files::Local(p.to_path_buf())));
     }
     if p.is_dir() {
@@ -725,12 +750,17 @@ async fn resolve_model(c: &reqwest::Client, home: &Path, a: &RunArgs) -> Result<
         let stem = f.path.rsplit('/').next().unwrap_or(&f.path).trim_end_matches(".gguf");
         let name = quant_of(stem).unwrap_or_else(|| stem.to_string());
         let auto = !matches!(name.as_str(), "BF16" | "F16" | "F32");
-        qs.push(Quant { name, file: f.path.clone(), bytes, sha256: if parts.len() > 1 { None } else { f.sha256.clone() }, auto });
+        qs.push(Quant { name, file: f.path.clone(), bytes, sha256: if parts.len() > 1 { None } else { f.sha256.clone() }, auto, host_bytes: 0 });
     }
     anyhow::ensure!(!qs.is_empty(), "{} has no tablinum.json and no .gguf files", a.model);
     qs.sort_by(|x, y| y.bytes.cmp(&x.bytes)); // biggest (best) first
     let name = a.model.rsplit('/').next().unwrap_or(&a.model).trim_end_matches("-GGUF").trim_end_matches("-gguf").to_string();
-    Ok((generic_manifest(&name, qs), files))
+    let mut m = generic_manifest(&name, qs);
+    // a vision projector in the repo (mmproj-*.gguf): the F16 one when there are several, else the first
+    let mut mm: Vec<_> = tree.iter().filter(|f| f.path.ends_with(".gguf") && f.path.to_lowercase().contains("mmproj")).collect();
+    mm.sort_by_key(|f| !f.path.to_uppercase().contains("F16"));
+    m.mmproj = mm.first().map(|f| FileSpec { file: f.path.clone(), bytes: f.size, sha256: f.sha256.clone() });
+    Ok((m, files))
 }
 
 fn generic_manifest(name: &str, quants: Vec<Quant>) -> Manifest {
@@ -744,6 +774,8 @@ fn generic_manifest(name: &str, quants: Vec<Quant>) -> Manifest {
         engram: Some(EngramSpec::default()),
         harness: None,
         adapters: vec![],
+        host_tensors: vec![],
+        mmproj: None,
     }
 }
 
@@ -836,17 +868,19 @@ pub fn plan_fit<'a>(m: &'a Manifest, h: &hw::Hw, want: Option<u32>, fixed: Optio
         None => vec!["f16".into(), "q8_0".into()],
     };
     let lite = |q: &Quant| q.name.contains("LB");
+    // what of the quant goes to the device: on a GPU machine the manifest's host tensors stay in system RAM
+    let dev = |q: &Quant| if h.gpus.is_empty() { q.bytes } else { q.gpu_bytes() };
     let (tier1, tier2): (Vec<&Quant>, Vec<&Quant>) = match fixed {
         Some(q) => (vec![q], vec![]),
         None => m.quants.iter().filter(|q| q.auto).partition(|q| !lite(q)),
     };
     // the longest context this quant + cache type leaves room for (whole 64K steps, at most max_context)
     let cap = |q: &Quant, kv: &str| -> u32 {
-        let room = budget.saturating_sub(mib(q.bytes)) * 1024 * 1024;
+        let room = budget.saturating_sub(mib(dev(q))) * 1024 * 1024;
         let t = room / per(kv).unwrap_or(u64::MAX).max(1);
         ((t / CTX_STEP) * CTX_STEP).min(maxc as u64) as u32
     };
-    let used = |q: &Quant, ctx: u32, kv: &str| (mib(q.bytes) + mib(per(kv).unwrap_or(0) * ctx as u64)) as f64 / 1024.0;
+    let used = |q: &Quant, ctx: u32, kv: &str| (mib(dev(q)) + mib(per(kv).unwrap_or(0) * ctx as u64)) as f64 / 1024.0;
     let how = "change with --ctx 2M|3M|max, --quant <name>, --kv f16|q8_0 (add --save to keep them)";
     let chosen = match want {
         None => {
@@ -873,6 +907,9 @@ pub fn plan_fit<'a>(m: &'a Manifest, h: &hw::Hw, want: Option<u32>, fixed: Optio
     match chosen {
         Some((q, kv, ctx)) => {
             let mut note = format!("fitted to {what}: {} with {ctx} tokens of context, {kv} KV cache (~{:.1} GB)", q.name, used(q, ctx, &kv));
+            if q.host_bytes > 0 && !h.gpus.is_empty() {
+                note.push_str(&format!(" + {:.1} GB in system RAM ({})", q.host_bytes as f64 / 1e9, m.host_tensors.join(", ")));
+            }
             if want.is_none() && ctx < maxc {
                 note.push_str(&format!("; the model supports {maxc}"));
             }
@@ -960,7 +997,7 @@ fn pick_quant<'a>(m: &'a Manifest, h: &hw::Hw) -> &'a Quant {
     let in_ram = |b: u64| mib(b) * 2 <= h.ram_mib;
     if h.vram_mib() > 0 {
         let budget = (h.vram_mib() * 85 / 100).saturating_sub(1536);
-        if let Some(q) = m.quants.iter().filter(|q| q.auto).find(|q| mib(q.bytes) <= budget) {
+        if let Some(q) = m.quants.iter().filter(|q| q.auto).find(|q| mib(q.gpu_bytes()) <= budget) {
             return q;
         }
     }
@@ -1258,5 +1295,48 @@ mod fit_tests {
         apply_settings(&home, &mut c).unwrap();
         assert!(c.ctx.is_none() && c.kv.is_none(), "--save alone forgets");
         std::fs::remove_dir_all(&home).ok();
+    }
+    /// Qwen4-35B-A3B / CTRL-35B-A3B shape: the n-gram table (per_layer_token_embd) stays in system RAM, so only the rest of each
+    /// quant counts against VRAM
+    fn qwen4() -> Manifest {
+        let gb = |x: f64| (x * 1e9) as u64;
+        let q = |n: &str, b: f64, host: f64, auto: bool| serde_json::json!({"name": n, "file": format!("{n}.gguf"), "bytes": gb(b), "host_bytes": gb(host), "auto": auto});
+        serde_json::from_value(serde_json::json!({
+            "schema": 1, "name": "q4", "llama_cpp": "b13002", "context": 262_144, "max_context": 1_048_576,
+            "ctx_bytes_per_token": {"f16": 24576, "q8_0": 13312}, "host_tensors": ["per_layer_token_embd"],
+            "mmproj": {"file": "mmproj-F16.gguf", "bytes": gb(0.9)},
+            "quants": [q("BF16", 112.8, 41.0, false), q("Q8_0", 59.99, 21.0, true), q("LB-Q4_K_XL", 36.24, 11.5, true), q("LB-IQ1_S", 21.27, 11.5, true)]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn host_tensors_stay_out_of_the_vram_budget() {
+        let m = qwen4();
+        assert_eq!(m.quant("Q8_0").unwrap().gpu_bytes(), 38_990_000_000);
+        // 48 GB: Q8_0 (39 GB on the GPU) holds a 256K context in f16 because the 21 GB table is in RAM
+        let (q, ctx, kv) = fit(&m, &gpu(48), Some(262_144));
+        assert_eq!((q.as_str(), ctx, kv), ("Q8_0", 262_144, None));
+        // without host bytes the same request no longer fits Q8_0
+        let mut whole = m.clone();
+        whole.quants.iter_mut().for_each(|q| q.host_bytes = 0);
+        assert_ne!(fit(&whole, &gpu(48), Some(262_144)).0, "Q8_0");
+        // fitting freely: with the table in RAM the full Q8_0 reaches far past 128K; counted on the GPU, only a Lite-Beam rung does
+        let (qa, ca, _) = fit(&m, &gpu(48), None);
+        assert_eq!(qa, "Q8_0");
+        assert!(ca >= 524_288, "{ca}");
+        assert!(fit(&whole, &gpu(48), None).0.starts_with("LB-"));
+        // on a CPU machine everything is in RAM: the full file counts
+        let cpu = hw::Hw { os: "linux", arch: "x86_64", accel: hw::Accel::Cpu, gpus: vec![], ram_mib: 256 * 1024, gpu_free_mib: vec![], ram_avail_mib: 0 };
+        let f = plan_fit(&m, &cpu, Some(262_144), m.quant("Q8_0"), None);
+        assert!(f.note.unwrap_or_default().contains("Q8_0") && !matches!(f.kv.as_deref(), Some("q4_0")));
+    }
+
+    #[test]
+    fn host_tensor_override_and_vision_projector() {
+        assert_eq!(host_ot(&["per_layer_token_embd".into()]).as_deref(), Some("per_layer_token_embd=CPU"));
+        assert_eq!(host_ot(&["a".into(), "b".into()]).as_deref(), Some("a=CPU,b=CPU"));
+        assert_eq!(host_ot(&[]), None);
+        assert_eq!(qwen4().mmproj.unwrap().file, "mmproj-F16.gguf");
     }
 }
