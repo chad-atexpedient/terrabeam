@@ -100,7 +100,8 @@ pub struct SseReader {
 impl SseReader {
     /// Feed a chunk; returns the complete `data:` payloads seen (parsed), for callers that rewrite the stream.
     pub fn feed(&mut self, c: &[u8]) -> Vec<String> {
-        if self.raw.len() < (16 << 20) {
+        // the raw body is only needed for a JSON (non-SSE) response; a stream is rebuilt from its events
+        if !self.sse && self.raw.len() < (64 << 20) {
             self.raw.extend_from_slice(c);
         }
         self.line.extend_from_slice(c);

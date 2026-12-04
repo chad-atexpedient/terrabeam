@@ -18,11 +18,23 @@ pub struct Hw {
     pub accel: Accel,
     pub gpus: Vec<(String, u64)>, // (name, total VRAM MiB)
     pub ram_mib: u64,
+    /// free VRAM per GPU in MiB when the driver reports it (other programs' use excluded); empty = unknown
+    pub gpu_free_mib: Vec<u64>,
+    /// RAM available to new programs (MemAvailable), MiB; 0 = unknown
+    pub ram_avail_mib: u64,
 }
 
 impl Hw {
     pub fn vram_mib(&self) -> u64 {
         self.gpus.iter().map(|g| g.1).sum()
+    }
+    /// VRAM free now (falls back to the total when the driver does not say)
+    pub fn vram_free_mib(&self) -> u64 {
+        if self.gpu_free_mib.len() == self.gpus.len() && !self.gpus.is_empty() {
+            self.gpu_free_mib.iter().sum()
+        } else {
+            self.vram_mib()
+        }
     }
     pub fn describe(&self) -> String {
         let g: Vec<String> = self.gpus.iter().map(|(n, v)| format!("{n} {:.1} GB", *v as f64 / 1024.0)).collect();
@@ -43,16 +55,24 @@ pub fn detect() -> Hw {
         // Apple Silicon: unified memory, Metal build; treat ~70% of RAM as usable by the GPU
         let accel = if arch == "aarch64" { Accel::Metal } else { Accel::Cpu };
         let gpus = if arch == "aarch64" { vec![("Apple GPU (unified)".into(), ram_mib * 7 / 10)] } else { vec![] };
-        return Hw { os, arch, accel, gpus, ram_mib };
+        return Hw { os, arch, accel, gpus, ram_mib, gpu_free_mib: vec![], ram_avail_mib: 0 };
     }
-    if let Some(q) = run("nvidia-smi", &["--query-gpu=name,memory.total", "--format=csv,noheader,nounits"]) {
-        let gpus: Vec<(String, u64)> = q
+    if let Some(q) = run("nvidia-smi", &["--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"]) {
+        let rows: Vec<(String, u64, u64)> = q
             .lines()
             .filter_map(|l| {
-                let (n, m) = l.rsplit_once(',')?;
-                Some((n.trim().to_string(), m.trim().parse().ok()?))
+                let (rest, f) = l.rsplit_once(',')?;
+                let (n, m) = rest.rsplit_once(',')?;
+                Some((n.trim().to_string(), m.trim().parse().ok()?, f.trim().parse().ok()?))
             })
             .collect();
+        // only the GPUs llama.cpp will see (CUDA_VISIBLE_DEVICES as indices; nvidia-smi lists every GPU)
+        let rows: Vec<(String, u64, u64)> = match visible_gpus() {
+            Some(ix) => rows.into_iter().enumerate().filter(|(i, _)| ix.contains(i)).map(|(_, r)| r).collect(),
+            None => rows,
+        };
+        let gpus: Vec<(String, u64)> = rows.iter().map(|r| (r.0.clone(), r.1)).collect();
+        let gpu_free_mib: Vec<u64> = rows.iter().map(|r| r.2).collect();
         let cuda = run("nvidia-smi", &[])
             .and_then(|h| {
                 let i = h.find("CUDA Version:")?;
@@ -62,7 +82,7 @@ pub fn detect() -> Hw {
             })
             .unwrap_or((12, 0));
         if !gpus.is_empty() {
-            return Hw { os, arch, accel: Accel::Cuda { cuda }, gpus, ram_mib };
+            return Hw { os, arch, accel: Accel::Cuda { cuda }, gpus, ram_mib, gpu_free_mib, ram_avail_mib: ram_avail_mib() };
         }
     }
     // AMD / Intel GPU: the Vulkan build (needs a Vulkan loader; vulkaninfo tells whether one is present)
@@ -75,10 +95,32 @@ pub fn detect() -> Hw {
             .collect();
         if !names.is_empty() {
             // VRAM is not in the summary; llama.cpp fits layers itself, so the quant choice uses RAM only
-            return Hw { os, arch, accel: Accel::Vulkan, gpus: names.into_iter().map(|n| (n, 0)).collect(), ram_mib };
+            return Hw { os, arch, accel: Accel::Vulkan, gpus: names.into_iter().map(|n| (n, 0)).collect(), ram_mib, gpu_free_mib: vec![], ram_avail_mib: ram_avail_mib() };
         }
     }
-    Hw { os, arch, accel: Accel::Cpu, gpus: vec![], ram_mib }
+    Hw { os, arch, accel: Accel::Cpu, gpus: vec![], ram_mib, gpu_free_mib: vec![], ram_avail_mib: ram_avail_mib() }
+}
+
+/// CUDA_VISIBLE_DEVICES as GPU indices (None when unset or not plain indices, e.g. UUIDs)
+fn visible_gpus() -> Option<Vec<usize>> {
+    parse_visible(&std::env::var("CUDA_VISIBLE_DEVICES").ok()?)
+}
+
+fn parse_visible(v: &str) -> Option<Vec<usize>> {
+    let v = v.trim();
+    if v.is_empty() {
+        return Some(vec![]);
+    }
+    v.split(',').map(|x| x.trim().parse::<usize>().ok()).collect()
+}
+
+/// MemAvailable on Linux (0 elsewhere: the total is used then)
+fn ram_avail_mib() -> u64 {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|m| m.lines().find(|l| l.starts_with("MemAvailable:")).and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok()))
+        .map(|k| k / 1024)
+        .unwrap_or(0)
 }
 
 fn ram_mib() -> u64 {
@@ -126,12 +168,41 @@ pub fn llama_assets(hw: &Hw, tag: &str) -> Vec<String> {
     }
 }
 
+/// Fallback asset sets, in order, for releases that do not carry this machine's exact build (e.g. a fork with fewer
+/// targets): CUDA 12.8 (runs on newer drivers), then the plain CPU build.
+pub fn llama_asset_fallbacks(hw: &Hw, tag: &str) -> Vec<Vec<String>> {
+    let cpu = |os: &str, arch: &str| -> Vec<String> {
+        match (os, arch) {
+            ("linux", "aarch64") => vec![format!("llama-{tag}-bin-ubuntu-arm64.tar.gz")],
+            ("windows", _) => vec![format!("llama-{tag}-bin-win-cpu-x64.zip")],
+            _ => vec![format!("llama-{tag}-bin-ubuntu-x64.tar.gz")],
+        }
+    };
+    match (hw.os, hw.arch, &hw.accel) {
+        ("linux", "x86_64", Accel::Cuda { .. }) => vec![
+            vec![format!("llama-{tag}-bin-ubuntu-cuda-12.8-x64.tar.gz"), format!("cudart-llama-{tag}-bin-ubuntu-cuda-12.8-x64.tar.gz")],
+            cpu("linux", "x86_64"),
+        ],
+        ("linux", a, _) => vec![cpu("linux", a)],
+        ("windows", _, _) => vec![cpu("windows", "x86_64")],
+        _ => vec![],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn hw(os: &'static str, arch: &'static str, accel: Accel) -> Hw {
-        Hw { os, arch, accel, gpus: vec![], ram_mib: 65536 }
+        Hw { os, arch, accel, gpus: vec![], ram_mib: 65536, gpu_free_mib: vec![], ram_avail_mib: 0 }
+    }
+
+    #[test]
+    fn visible_devices_are_indices() {
+        assert_eq!(parse_visible("0"), Some(vec![0]));
+        assert_eq!(parse_visible("1, 3"), Some(vec![1, 3]));
+        assert_eq!(parse_visible(""), Some(vec![]));
+        assert_eq!(parse_visible("GPU-5c1e"), None, "UUIDs: keep every GPU");
     }
 
     #[test]
@@ -142,5 +213,15 @@ mod tests {
         assert_eq!(llama_assets(&hw("macos", "aarch64", Accel::Metal), t), vec!["llama-b12078-bin-macos-arm64.tar.gz"]);
         assert_eq!(llama_assets(&hw("windows", "x86_64", Accel::Cuda { cuda: (12, 6) }), t)[1], "cudart-llama-bin-win-cuda-12.4-x64.zip");
         assert_eq!(llama_assets(&hw("linux", "x86_64", Accel::Cpu), t), vec!["llama-b12078-bin-ubuntu-x64.tar.gz"]);
+    }
+
+    #[test]
+    fn falls_back_to_cuda_12_8_then_cpu() {
+        let t = "mbloop-b1";
+        let fb = llama_asset_fallbacks(&hw("linux", "x86_64", Accel::Cuda { cuda: (13, 5) }), t);
+        assert_eq!(fb[0][0], "llama-mbloop-b1-bin-ubuntu-cuda-12.8-x64.tar.gz");
+        assert_eq!(fb[1], vec!["llama-mbloop-b1-bin-ubuntu-x64.tar.gz"]);
+        assert_eq!(llama_asset_fallbacks(&hw("windows", "x86_64", Accel::Vulkan), t), vec![vec!["llama-mbloop-b1-bin-win-cpu-x64.zip".to_string()]]);
+        assert!(llama_asset_fallbacks(&hw("macos", "aarch64", Accel::Metal), t).is_empty());
     }
 }

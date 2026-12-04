@@ -1,18 +1,24 @@
-<p align="center"><img src="assets/hero.svg" alt="terrabeam: any model, with the library attached" width="100%"></p>
-<p align="center"><img src="assets/tiles.svg" alt="1 command · any GGUF · open library · MIT" width="100%"></p>
+<p align="center"><img src="assets/terrabeam-banner.png" alt="terrabeam: memory that never breaks the cache. Run any GGUF model with long-conversation memory, up to millions of tokens." width="100%"></p>
 
-**terrabeam** runs a language model on your own computer and connects it to the
-[Tablinum](https://huggingface.co/tablinum) knowledge library and a persistent memory. Everything sits behind an ordinary
-OpenAI-style endpoint, so it works with the apps you already use.
+# terrabeam
 
-When you ask a question, terrabeam searches the library (Wikipedia, case law, software documentation, Stack Exchange,
-regulations, open textbooks), passes the three best passages to the model, and the model answers from them. Tablinum
-models are trained to read those passages and to say so when they don't contain the answer. Any other model gets the
-same passages as clearly marked sources.
+**terrabeam** runs a language model on your own computer with the memory around it: a session ledger that remembers a
+conversation millions of tokens long without ever breaking the prompt cache, the [Tablinum](https://huggingface.co/tablinum)
+knowledge library, and long-term notes. Everything sits behind an ordinary OpenAI-style endpoint, so it works with the
+apps you already use.
 
-> **Moon-Beam 8B is out of preview:** `tablinum/Moon-Beam-8B-A1B-GGUF` (old `-Preview` links redirect). The library is now
-> [Tablinum-3](https://huggingface.co/datasets/tablinum/tablinum-3): 34 tables, 210M passages, with new agent tables
-> (app manuals, web and MCP specs, sysadmin and developer Q&A, scientific code) and home repair.
+**[Quick start](#quick-start)** · [Long-conversation memory](#long-conversation-memory) · [Any model, any app](#any-model-any-app) ·
+[Staircase benchmark](bench/staircase) · [Site](https://chadstthomas-svg.github.io/terrabeam/) ·
+[Results](https://huggingface.co/spaces/tablinum/memory-belongs-to-the-harness)
+
+![0% to 100% recall at 2.9M tokens; a 128K model reaching 1M tokens; at most 313 new tokens per follow-up](assets/highlights.png)
+
+| You want to | Run |
+| :--- | :--- |
+| Chat with a model, with memory and the library | `terrabeam run tablinum/Moon-Beam-2-8B-A1B-GGUF` |
+| Give any GGUF model long-conversation memory | `terrabeam run unsloth/Qwen3-8B-GGUF --ledger auto` |
+| Add memory and the library to a server you already run | `terrabeam proxy --upstream http://127.0.0.1:8000` |
+| Give a coding agent the library | `terrabeam mcp --pack agent` |
 
 ## Quick start
 
@@ -63,7 +69,62 @@ The response header `x-engram-sources` lists the passages the model was given.
 Step-by-step setup for **Open WebUI**, **LM Studio**, **Ollama**, **Claude Code**, **Claude Desktop**, **Cursor**,
 **Continue**, **Cline**, **opencode** and **Python** is in **[docs/harnesses.md](docs/harnesses.md)**.
 
-## The library (engram packs)
+## Long-conversation memory
+
+A model that "forgets" what was said a million tokens ago usually has not lost the ability to read it: handed the right
+passage, it answers. What fails is *finding* that passage in its own context. terrabeam's **session ledger** does the finding.
+It indexes every turn of a conversation as it grows (and every sentence of a long pasted document), and adds the excerpts that
+answer the question to the **last user turn only**. Every earlier token stays byte-identical, so `llama.cpp` keeps reusing its
+prompt cache: a follow-up question on a 2.9M-token conversation processes a few hundred new tokens instead of re-reading it.
+
+```sh
+terrabeam run tablinum/Moon-Beam-2-8B-A1B-GGUF                         # the model's manifest turns the ledger on
+terrabeam run unsloth/Qwen3-8B-GGUF --ledger auto                      # any GGUF model
+terrabeam run unsloth/Qwen3-8B-GGUF --ledger auto --ledger-window 64K  # conversations far longer than the window
+```
+
+- **Fits your machine.** terrabeam picks the longest context that fits your GPU and RAM, and the KV cache type (f16 when it
+  fits, else q8_0). Change it with `--ctx 128K|2M|3M|max`, `--quant`, `--kv`; `--save` remembers your choice for that model.
+- **Sliding window.** `--ledger-window 64K` sends only the most recent 64K tokens plus excerpts drawn from the *whole* history;
+  the window start moves in blocks, so the cache still holds between moves. With the ledger on, history in context adds little:
+  a 128K model answers 100% of Staircase tasks at 1M tokens this way.
+- **Per request.** Header `X-Ledger: off` (or `"ledger": false`) turns it off; `X-Ledger-Window: 64K` sets the window;
+  the response header `x-terrabeam-ledger` reports what was indexed and retrieved.
+- **Tools.** `--ledger tool` gives the model a `recall_conversation` tool instead; `--ledger both` does both.
+
+**Measured on [Staircase](bench/staircase)**, a business conversation that grows from 8K tokens to each model's maximum context,
+with every task asked three ways on the same cached history: the model alone, through the ledger, and with the gold evidence
+handed over. Handed the evidence, the models answer almost everything; alone, they lose track as the conversation grows; the
+ledger recovers most of the difference.
+
+![Staircase across six models: model alone, with the ledger, and with the gold evidence](assets/staircase-models.png)
+
+<details>
+<summary><b>How the ledger works, and finding versus using</b></summary>
+
+- **Incremental index:** each turn is hashed with its role; a new request re-indexes only what changed. BM25, static
+  embeddings and a MiniLM cross-encoder, all on the CPU (0.7 s for a 23,044-turn, 2.92M-token conversation).
+- **Search per entity:** a question that names several things ("the Larkspur and Orchard contracts") becomes one search per
+  name. Rows that hold an exact identifier the question names (`OPP-28456`, `REQ-6481`) always reach the ranking.
+- **Updates:** when a later turn changes a value, the earlier statement is labelled "updated at turn N" and the newer one
+  "latest", so the model uses the corrected value.
+- **Cache safety:** excerpts go into the last user turn only; when an app re-sends that turn later, terrabeam restores exactly
+  the text it injected, so the prompt keeps extending the cached one.
+
+The gold-evidence condition shows where failures come from. On Moon-Beam 2 the model alone answers 8% of Staircase tasks to
+3M tokens, through the ledger 77%, and handed the evidence 99%: what remains is retrieval, not reading.
+
+![Finding versus using on Staircase and Staircase-MSP](assets/finding-vs-using.png)
+
+Paper, data and interactive results: [Memory belongs to the harness](https://huggingface.co/spaces/tablinum/memory-belongs-to-the-harness) ·
+[Staircase dataset](https://huggingface.co/datasets/tablinum/staircase) · [bench/](bench/).
+
+</details>
+
+## Reference
+
+<details>
+<summary><b>The library (engram packs)</b></summary>
 
 | Pack | Size | Tables |
 |---|---|---|
@@ -85,7 +146,10 @@ included in a pack, whatever its license.
 To turn the library off for one request, send `"engram": false` or the header `X-Engram: off`. To run without it, use
 `--no-engram`.
 
-## Memory
+</details>
+
+<details>
+<summary><b>Long-term memory notes</b></summary>
 
 ```sh
 terrabeam run tablinum/Moon-Beam-8B-A1B-GGUF --memory long-term
@@ -108,7 +172,10 @@ the question, such as a name or place; common words like "what" or "my" don't co
   - `terrabeam proxy` keeps memory off when the upstream is not on your machine or a private network (a cloud API would
     receive your notes inside the prompt); `--allow-remote-memory` turns it back on. Library passages are always allowed.
 
-## Built for agents
+</details>
+
+<details>
+<summary><b>Built for agents</b></summary>
 
 - **The model can search for itself.** With `--library-tool`, the model gets a `search_library` tool (plus `remember` and
   `recall` with `--memory`). terrabeam runs those calls and keeps going until the model answers. Your app only sees
@@ -125,7 +192,10 @@ the question, such as a name or place; common words like "what" or "my" don't co
   `tb1;inject=tablinum;k=3;tool=none;reasoning=keep`: the injection layout, passages per question, library tool and
   reasoning handling. When you run a model differently from how it was trained, terrabeam says so at startup.
 
-## Training data and evaluation in the same harness
+</details>
+
+<details>
+<summary><b>Training data and evaluation in the same harness</b></summary>
 
 - **`--record DIR`** writes every exchange to `DIR/exchanges-<day>.jsonl`: the request as sent, every message the model
   saw (passages, restored reasoning, library steps), its full answer with reasoning and tool calls, and the sources used.
@@ -144,18 +214,10 @@ the question, such as a name or place; common words like "what" or "my" don't co
   Grading is correct +1, "I don't know" 0, wrong −1. Every proxy also serves `POST /env/render` and `POST /env/grade`,
   so a trainer can use the exact prompts and rewards. Task format and the builder are in [envs/](envs/).
 
-## Commands
+</details>
 
-| Command | What it does |
-|---|---|
-| `terrabeam run <model>` | Runs a model with the library and memory. Flags: `--quant`, `--pack`, `--tables`, `--memory`, `--no-engram`, `--library-tool`, `--client-reasoning`, `--adapter`, `--record`, `--cpu`, `--ctx`, `--port`, `-- <llama-server args>` |
-| `terrabeam proxy --upstream <url>` | Puts the library and memory in front of a server you already run (same flags; `--keep-reasoning` to restore reasoning; `--allow-remote-memory` for a non-local upstream) |
-| `terrabeam env run --tasks <file> --upstream <url>` | Runs tasks through the harness, grades them, and writes per-task solve rates |
-| `terrabeam mcp` | Runs the library (and `--memory`) as an MCP server on stdio (tools: `search_library`, `library_tables`, and `remember` / `recall` with memory) |
-| `terrabeam pack <name>` | Downloads a pack ahead of time |
-| `terrabeam serve` | Runs the library as an HTTP service (`/search`, `/inject`); this is how Rig uses it |
-
-## How it works
+<details>
+<summary><b>How retrieval and the proxy work</b></summary>
 
 - **Retrieval:** pure Rust. It reads the published tables directly:
   - Faiss IVF-SQ8 indexes;
@@ -178,6 +240,19 @@ the question, such as a name or place; common words like "what" or "my" don't co
   unchanged, streaming included.
 
 See [DESIGN.md](DESIGN.md) for details.
+
+</details>
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `terrabeam run <model>` | Runs a model with the library and memory. Flags: `--quant`, `--pack`, `--tables`, `--memory`, `--no-engram`, `--library-tool`, `--client-reasoning`, `--adapter`, `--record`, `--cpu`, `--ctx`, `--kv`, `--save`, `--ledger`, `--ledger-window`, `--port`, `-- <llama-server args>` |
+| `terrabeam proxy --upstream <url>` | Puts the library and memory in front of a server you already run (same flags; `--keep-reasoning` to restore reasoning; `--allow-remote-memory` for a non-local upstream) |
+| `terrabeam env run --tasks <file> --upstream <url>` | Runs tasks through the harness, grades them, and writes per-task solve rates |
+| `terrabeam mcp` | Runs the library (and `--memory`) as an MCP server on stdio (tools: `search_library`, `library_tables`, and `remember` / `recall` with memory) |
+| `terrabeam pack <name>` | Downloads a pack ahead of time |
+| `terrabeam serve` | Runs the library as an HTTP service (`/search`, `/inject`); this is how Rig uses it |
 
 ## Credit and license
 

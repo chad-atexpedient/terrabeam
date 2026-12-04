@@ -55,6 +55,20 @@ fn strip_think(s: &str) -> String {
     }
 }
 
+/// Digits split by spaces (from "-" or "." after [`norm`]) joined: "7 2 0 8" -> "7208", so a code read out digit by digit or with
+/// separators matches. Words are left alone.
+fn collapse_digits(s: &str) -> String {
+    let c: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    for (i, ch) in c.iter().enumerate() {
+        if *ch == ' ' && i > 0 && i + 1 < c.len() && c[i - 1].is_ascii_digit() && c[i + 1].is_ascii_digit() {
+            continue;
+        }
+        out.push(*ch);
+    }
+    out
+}
+
 /// (verdict, reward)
 pub fn grade(task: &Value, answer: &str) -> (&'static str, f64) {
     let a = norm(&strip_think(answer));
@@ -63,7 +77,8 @@ pub fn grade(task: &Value, answer: &str) -> (&'static str, f64) {
     }
     let mut golds: Vec<String> = vec![task["gold"].as_str().unwrap_or_default().to_string()];
     golds.extend(task["aliases"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)));
-    if golds.iter().map(|g| norm(g)).any(|g| !g.trim().is_empty() && a.contains(&g)) {
+    let ac = collapse_digits(&a);
+    if golds.iter().map(|g| norm(g)).any(|g| !g.trim().is_empty() && (a.contains(&g) || ac.contains(&collapse_digits(&g)))) {
         return ("correct", 1.0);
     }
     // "don t know" etc. after normalisation (apostrophes dropped: "don't" -> "dont"; both spellings listed)
@@ -166,7 +181,11 @@ pub async fn env_run(a: EnvRunArgs) -> Result<()> {
         tasks.truncate(n);
     }
     let mut lib = a.lib.clone();
-    if tasks.iter().any(|t| t["kind"] == "memory") && lib.memory == memory::Mode::Off {
+    if tasks.iter().any(|t| t["kind"] == "memory") && lib.memory != memory::Mode::LongTerm {
+        if lib.memory == memory::Mode::Session {
+            eprintln!("terrabeam env: memory tasks replay earlier conversations in their own sessions; --memory session would never \
+                       recall them (closed-book). Using long-term memory.");
+        }
         lib.memory = memory::Mode::LongTerm;
     }
     // the env's memory lives in its own home so it never touches the user's notes
@@ -218,15 +237,21 @@ pub async fn env_run(a: EnvRunArgs) -> Result<()> {
                 for (i, conv) in r["prior"].as_array().into_iter().flatten().enumerate() {
                     let mut b = json!({"messages": conv, "engram": false, "library_tool": false, "memory": true, "max_tokens": 64});
                     merge(&mut b, &json!({"chat_template_kwargs": extra.get("chat_template_kwargs").cloned().unwrap_or(json!({}))}));
-                    let _ = http.post(format!("{base}/v1/chat/completions")).header("x-user-id", &user).header("x-session-id", format!("prior{i}")).json(&b).send().await;
+                    // read the reply to the end: the proxy stores the turn in memory when the response is complete
+                    if let Ok(r) = http.post(format!("{base}/v1/chat/completions")).header("x-user-id", &user).header("x-session-id", format!("prior{i}")).json(&b).send().await {
+                        let _ = r.bytes().await;
+                    }
                 }
                 let mut body = r["body"].clone();
                 merge(&mut body, extra);
                 body["stream"] = json!(false);
                 let resp = http.post(format!("{base}/v1/chat/completions")).header("x-user-id", &user).header("x-session-id", "q").json(&body).send().await;
+                let (mut memh, mut ledh) = (None::<String>, None::<String>);
                 let (answer, reasoning, finish, usage, sources, err) = match resp {
                     Ok(r) => {
                         let src = r.headers().get("x-engram-sources").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+                        memh = r.headers().get("x-terrabeam-memory").and_then(|v| v.to_str().ok()).map(String::from);
+                        ledh = r.headers().get("x-terrabeam-ledger").and_then(|v| v.to_str().ok()).map(String::from);
                         match r.json::<Value>().await {
                             Ok(v) => {
                                 let m = &v["choices"][0]["message"];
@@ -244,6 +269,7 @@ pub async fn env_run(a: EnvRunArgs) -> Result<()> {
                     "id": id, "kind": t["kind"], "split": t["split"], "table": t["table"], "control": c, "attempt": n, "verdict": verdict,
                     "reward": reward, "answer": answer, "reasoning_chars": reasoning.chars().count(), "finish": finish, "usage": usage,
                     "sources": sources, "ms": started.elapsed().as_millis() as u64, "error": err, "harness": px.harness,
+                    "memory_notes": memh.and_then(|m| m.parse::<u64>().ok()), "ledger": ledh,
                 });
                 if c.as_str() == "live" {
                     if let Some((r3, r10)) = recall.get(&id) {
@@ -276,18 +302,20 @@ pub async fn env_run(a: EnvRunArgs) -> Result<()> {
 /// Per control: correct / abstain / incorrect rates and the index; per task: solve rate per control (calibration).
 pub fn summarize(rows: &[Value], harness: &str) -> Value {
     let mut by: BTreeMap<String, [usize; 4]> = BTreeMap::new();
+    let mut by_kind: BTreeMap<String, BTreeMap<String, [usize; 4]>> = BTreeMap::new();
     let mut per_task: BTreeMap<String, BTreeMap<String, (usize, usize)>> = BTreeMap::new();
     let (mut r3, mut r10, mut nlive) = (0usize, 0usize, 0usize);
     let mut seen_live = std::collections::HashSet::new();
     for r in rows {
         let c = r["control"].as_str().unwrap_or("").to_string();
-        let e = by.entry(c.clone()).or_default();
-        match r["verdict"].as_str() {
-            Some("correct") => e[0] += 1,
-            Some("abstain") => e[1] += 1,
-            Some("incorrect") => e[2] += 1,
-            _ => e[3] += 1,
-        }
+        let slot = match r["verdict"].as_str() {
+            Some("correct") => 0,
+            Some("abstain") => 1,
+            Some("incorrect") => 2,
+            _ => 3,
+        };
+        by.entry(c.clone()).or_default()[slot] += 1;
+        by_kind.entry(r["kind"].as_str().unwrap_or("?").to_string()).or_default().entry(c.clone()).or_default()[slot] += 1;
         let id = r["id"].as_str().unwrap_or("").to_string();
         let pt = per_task.entry(id.clone()).or_default().entry(c.clone()).or_default();
         pt.1 += 1;
@@ -300,19 +328,19 @@ pub fn summarize(rows: &[Value], harness: &str) -> Value {
             r10 += r["gold_in_top10"].as_bool().unwrap_or(false) as usize;
         }
     }
-    let controls: BTreeMap<String, Value> = by
-        .iter()
-        .map(|(c, [ok, ab, bad, er])| {
-            let n = (ok + ab + bad).max(1) as f64;
-            (c.clone(), json!({"n": ok + ab + bad, "errors": er, "correct": *ok as f64 / n * 100.0, "abstain": *ab as f64 / n * 100.0,
-                "incorrect": *bad as f64 / n * 100.0, "index": (*ok as f64 - *bad as f64) / n * 100.0}))
-        })
-        .collect();
+    let block = |[ok, ab, bad, er]: &[usize; 4]| {
+        let n = (ok + ab + bad).max(1) as f64;
+        json!({"n": ok + ab + bad, "errors": er, "correct": *ok as f64 / n * 100.0, "abstain": *ab as f64 / n * 100.0,
+            "incorrect": *bad as f64 / n * 100.0, "index": (*ok as f64 - *bad as f64) / n * 100.0})
+    };
+    let controls: BTreeMap<String, Value> = by.iter().map(|(c, v)| (c.clone(), block(v))).collect();
+    let kinds: BTreeMap<String, Value> =
+        by_kind.iter().map(|(k, m)| (k.clone(), Value::Object(m.iter().map(|(c, v)| (c.clone(), block(v))).collect()))).collect();
     let calib: BTreeMap<String, Value> = per_task
         .iter()
         .map(|(id, m)| (id.clone(), Value::Object(m.iter().map(|(c, (s, n))| (c.clone(), json!({"solved": s, "attempts": n}))).collect())))
         .collect();
-    json!({"harness": harness, "controls": controls,
+    json!({"harness": harness, "controls": controls, "kinds": kinds,
         "retrieval": {"tasks": nlive, "gold_in_top3": r3 as f64 / nlive.max(1) as f64 * 100.0, "gold_in_top10": r10 as f64 / nlive.max(1) as f64 * 100.0},
         "calibration": calib})
 }
@@ -334,6 +362,13 @@ mod tests {
         // whole words only
         let y = json!({"gold": "Ra"});
         assert_eq!(grade(&y, "Ramses II").0, "incorrect");
+        // codes with separators
+        let c = json!({"gold": "7208"});
+        assert_eq!(grade(&c, "Your locker combination is 7-2-0-8.").0, "correct");
+        assert_eq!(grade(&c, "It is 72 08").0, "correct");
+        assert_eq!(grade(&c, "It is 7209").0, "incorrect");
+        let po = json!({"gold": "PO-48399"});
+        assert_eq!(grade(&po, "The purchase order is PO 48399.").0, "correct");
     }
 
     #[test]
@@ -350,5 +385,9 @@ mod tests {
         assert_eq!(s["calibration"]["a"]["live"]["solved"], 1);
         assert_eq!(s["calibration"]["a"]["live"]["attempts"], 2);
         assert!((s["retrieval"]["gold_in_top3"].as_f64().unwrap() - 50.0).abs() < 1e-9);
+        let k = summarize(&[json!({"id": "m", "kind": "memory", "control": "closed", "verdict": "correct"}),
+            json!({"id": "f", "kind": "fact", "control": "closed", "verdict": "incorrect"})], "h");
+        assert_eq!(k["kinds"]["memory"]["closed"]["correct"], 100.0);
+        assert_eq!(k["kinds"]["fact"]["closed"]["incorrect"], 100.0);
     }
 }

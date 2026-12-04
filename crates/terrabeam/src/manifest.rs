@@ -12,9 +12,13 @@ pub struct Manifest {
     pub stage: Option<String>,
     #[serde(default)]
     pub mission: Option<String>,
-    /// pinned ggml-org/llama.cpp release tag (upstream builds run the model + MTP)
+    /// pinned llama.cpp release tag (upstream builds run the model + MTP)
     #[serde(default)]
     pub llama_cpp: String,
+    /// GitHub repo the llama.cpp release comes from (default ggml-org/llama.cpp). A looped model (`loop` set) needs a build
+    /// with the loop runtime, e.g. `chadstthomas-svg/llama.cpp`; same asset names as upstream releases.
+    #[serde(default)]
+    pub llama_repo: Option<String>,
     /// GGUF files, best quality first; terrabeam takes the best one that fits the hardware
     #[serde(default)]
     pub quants: Vec<Quant>,
@@ -22,6 +26,14 @@ pub struct Manifest {
     pub mtp: Option<Mtp>,
     #[serde(default = "default_ctx")]
     pub context: u32,
+    /// the longest context the model supports (`--ctx max`); default: `context`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_context: Option<u32>,
+    /// device memory per token of context by KV cache type ("f16", "q8_0"): the KV cache plus the attention buffers that grow
+    /// with the context (mask, dequantized cache). With it terrabeam fits the quant, the cache type and the longest context
+    /// to the machine it runs on
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ctx_bytes_per_token: BTreeMap<String, u64>,
     /// llama-server defaults for requests that do not set them (Ling: T 1.0 / top_p .95 / top_k 20; greedy loops when thinking)
     #[serde(default)]
     pub sampling: BTreeMap<String, f64>,
@@ -105,6 +117,35 @@ pub struct HarnessSpec {
     /// give earlier reasoning back to the model when clients drop it (default on)
     #[serde(default = "yes")]
     pub keep_reasoning: bool,
+    /// the session ledger this model is served with (flags override each field)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger: Option<LedgerSpec>,
+    /// terrabeam's tools offered to the model: library, memory, conversation
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<String>>,
+    /// memory notes recalled per request
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_k: Option<usize>,
+}
+
+/// `harness.ledger` in tablinum.json, e.g. {"mode": "auto", "k": 6, "k_doc": 12, "hops": 2}.
+#[derive(Clone, Debug, Deserialize, Serialize, Default)]
+pub struct LedgerSpec {
+    pub mode: crate::ledger::Mode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k_doc: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hops: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_chars: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_score: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersede: Option<crate::ledger::Supersede>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tail: Option<crate::ledger::Tail>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

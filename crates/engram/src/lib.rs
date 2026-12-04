@@ -3,6 +3,7 @@
 pub mod bm25;
 pub mod embed;
 pub mod ivf;
+pub mod memindex;
 pub mod passages;
 pub mod rerank;
 pub mod router;

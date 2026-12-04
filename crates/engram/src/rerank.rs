@@ -18,6 +18,20 @@ enum Backend {
     Ort(std::sync::Mutex<ort::session::Session>, #[allow(dead_code)] ort::environment::Environment), // env kept alive with the session
 }
 
+/// ONNX Runtime allows one environment per process: every cross-encoder (the library's, the session ledger's, memory's)
+/// shares it.
+#[cfg(feature = "ort")]
+fn ort_env() -> Result<ort::environment::Environment> {
+    static ENV: std::sync::Mutex<Option<ort::environment::Environment>> = std::sync::Mutex::new(None);
+    let mut g = ENV.lock().unwrap();
+    if let Some(e) = &*g {
+        return Ok(e.clone());
+    }
+    let e = ort::init().with_name("terrabeam").with_telemetry(false).build().map_err(|e| anyhow::anyhow!("ort env: {e}"))?;
+    *g = Some(e.clone());
+    Ok(e)
+}
+
 pub struct CrossEncoder {
     backend: Backend,
     tok: Tokenizer,
@@ -39,7 +53,7 @@ impl CrossEncoder {
         #[cfg(feature = "ort")]
         if prefer_ort && onnx.exists() {
             use ort::session::builder::GraphOptimizationLevel;
-            let env = ort::init().with_name("terrabeam").with_telemetry(false).build().map_err(|e| anyhow::anyhow!("ort env: {e}"))?;
+            let env = ort_env()?;
             let sess = ort::session::Session::builder(&env)
                 .map_err(|e| anyhow::anyhow!("{e}"))?
                 .with_optimization_level(GraphOptimizationLevel::Level3)
@@ -129,5 +143,15 @@ impl CrossEncoder {
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(all(test, feature = "ort"))]
+mod ort_env_tests {
+    #[test]
+    fn one_environment_is_shared_by_every_cross_encoder() {
+        let a = super::ort_env().unwrap();
+        let b = super::ort_env().expect("a second cross-encoder (ledger / memory next to the library) gets the same environment");
+        drop((a, b));
     }
 }
