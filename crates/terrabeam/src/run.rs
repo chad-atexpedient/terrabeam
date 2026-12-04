@@ -868,8 +868,10 @@ pub fn plan_fit<'a>(m: &'a Manifest, h: &hw::Hw, want: Option<u32>, fixed: Optio
         None => vec!["f16".into(), "q8_0".into()],
     };
     let lite = |q: &Quant| q.name.contains("LB");
-    // what of the quant goes to the device: on a GPU machine the manifest's host tensors stay in system RAM
-    let dev = |q: &Quant| if h.gpus.is_empty() { q.bytes } else { q.gpu_bytes() };
+    // what goes to the device: on a GPU machine the manifest's host tensors stay in system RAM, and the vision projector
+    // (loaded by default) takes its size on the GPU too
+    let vision = if h.gpus.is_empty() { 0 } else { m.mmproj.as_ref().map(|v| v.bytes).unwrap_or(0) };
+    let dev = |q: &Quant| (if h.gpus.is_empty() { q.bytes } else { q.gpu_bytes() }) + vision;
     let (tier1, tier2): (Vec<&Quant>, Vec<&Quant>) = match fixed {
         Some(q) => (vec![q], vec![]),
         None => m.quants.iter().filter(|q| q.auto).partition(|q| !lite(q)),
