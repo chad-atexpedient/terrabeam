@@ -188,6 +188,10 @@ the question, such as a name or place; common words like "what" or "my" don't co
   this off; for `proxy`, turn it on with `--keep-reasoning`).
 - **Adapters per app.** A model's `tablinum.json` can list LoRA adapters, for example one trained for a particular
   agent app. `terrabeam run <model> --adapter <name>` loads it on top of the same GGUF.
+- **Big lookup tables stay in RAM.** A manifest can name tensors to keep in system memory on a GPU machine
+  (`host_tensors`, e.g. Qwen4's 20B-parameter n-gram table `per_layer_token_embd`). terrabeam passes
+  `-ot <pattern>=CPU` and counts only the rest of each quant against VRAM, so Qwen4-35B-A3B's Q8_0 fits a 48 GB GPU
+  with a long context. A vision projector (`mmproj`) loads too; `--no-vision` leaves it out.
 - **The harness has a version.** Every response carries `x-terrabeam-harness`, for example
   `tb1;inject=tablinum;k=3;tool=none;reasoning=keep`: the injection layout, passages per question, library tool and
   reasoning handling. When you run a model differently from how it was trained, terrabeam says so at startup.
