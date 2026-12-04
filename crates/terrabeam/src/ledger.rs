@@ -469,6 +469,22 @@ fn id_match(ids: &[String], text: &str) -> f32 {
 /// Score added to a candidate holding everything the question names (cross-encoder logits span roughly -10..10).
 const ID_BOOST: f32 = 3.0;
 
+/// The exact record identifiers a question names (hyphenated codes such as `OPP-28456`, `or2-sql07`, `REQ-6481`), lowercased.
+fn exact_ids(q: &str) -> Vec<String> {
+    let mut v: Vec<String> = codes(q).into_iter().filter(|c| c.len() >= 5 && c.contains('-') && !c.contains(' ')).collect();
+    v.sort();
+    v
+}
+
+/// A candidate holding one of the question's exact identifiers is kept whatever the cross-encoder says: it under-scores table
+/// rows and log lines for instruction-like requests ("give me the rows for OPP-28456 as CSV").
+fn holds_id(ids: &[String], text: &str) -> bool {
+    !ids.is_empty() && {
+        let t = text.to_lowercase();
+        ids.iter().any(|i| t.contains(i.as_str()))
+    }
+}
+
 /// `later` restates `earlier`: the same item (its codes come back; when both name multi-word entities, they share one) and
 /// most of its content words, with an update cue (or nearly all of them without one).
 pub(crate) fn restates(earlier: &HashSet<String>, later: &HashSet<String>, earlier_text: &str, later_text: &str) -> bool {
@@ -655,7 +671,8 @@ impl Ledger {
                     match ce.score(sq, &texts) {
                         Ok(sc) => {
                             let floor = if doc { sc.iter().copied().fold(f32::MIN, f32::max) - DOC_GAP } else { floor };
-                            units.iter().zip(sc).filter(|(_, x)| *x >= floor).map(|(&u, x)| (x, u)).collect()
+                            let qids = exact_ids(sq);
+                            units.iter().zip(sc).filter(|(u, x)| *x >= floor || holds_id(&qids, s.unit_text(**u))).map(|(&u, x)| (x, u)).collect()
                         }
                         Err(_) => units.iter().filter_map(|&u| bm.get(&unit_chunk(u)).map(|x| (*x, u))).collect(),
                     }
@@ -870,7 +887,8 @@ impl Ledger {
                         match ce.score(sq, &refs) {
                             Ok(sc) => {
                                 let floor = if doc { sc.iter().copied().fold(f32::MIN, f32::max) - DOC_GAP } else { floor };
-                                units.iter().zip(sc).filter(|(_, x)| *x >= floor).map(|(&u, x)| (x, u)).collect()
+                                let qids = exact_ids(sq);
+                                units.iter().zip(sc).filter(|(u, x)| *x >= floor || holds_id(&qids, s.unit_text(**u))).map(|(&u, x)| (x, u)).collect()
                             }
                             Err(_) => vec![],
                         }
@@ -912,6 +930,15 @@ pub fn as_passages(r: &Recall) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_exact_identifier_keeps_its_rows() {
+        let ids = exact_ids("Give me the current rows for OPP-28456, OPP-49353 and or2-sql07 as CSV for Q3 2026.");
+        assert_eq!(ids, vec!["opp-28456", "opp-49353", "or2-sql07"], "hyphenated codes only, no quarter");
+        assert!(holds_id(&ids, "| OPP-49353 | Juniper Media | Proposal | 246500 |"));
+        assert!(!holds_id(&ids, "| OPP-11111 | Juniper Media | Proposal | 246500 |"));
+        assert!(exact_ids("What is the Q3 2026 budget for Marketing?").is_empty());
+    }
+
     use super::*;
     use serde_json::json;
 
