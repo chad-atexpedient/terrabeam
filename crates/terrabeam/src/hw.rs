@@ -102,7 +102,7 @@ pub fn detect() -> Hw {
 }
 
 /// CUDA_VISIBLE_DEVICES as GPU indices (None when unset or not plain indices, e.g. UUIDs)
-fn visible_gpus() -> Option<Vec<usize>> {
+pub(crate) fn visible_gpus() -> Option<Vec<usize>> {
     parse_visible(&std::env::var("CUDA_VISIBLE_DEVICES").ok()?)
 }
 

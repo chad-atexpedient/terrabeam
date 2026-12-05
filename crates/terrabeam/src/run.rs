@@ -6,7 +6,7 @@
 
 use crate::history::History;
 use crate::record::Recorder;
-use crate::{fetch, hw, inject, ledger, libtools, manifest::{EngramSpec, FileSpec, HarnessSpec, Manifest, Quant}, memory, packs, proxy};
+use crate::{engine, fetch, hw, inject, ledger, libtools, manifest::{EngramSpec, FileSpec, HarnessSpec, Manifest, Quant}, memory, packs, proxy};
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -184,6 +184,19 @@ pub struct RunArgs {
     /// use this llama-server binary instead of the pinned release
     #[arg(long, env = "TERRABEAM_LLAMA_SERVER")]
     pub llama_server: Option<PathBuf>,
+    /// inference engine: auto (the fastest that runs this model here: measured by `terrabeam bench`, else a rule of thumb),
+    /// llama.cpp, vulkan, vllm or sglang [default: auto]
+    #[arg(long, value_parser = engine::check_engine)]
+    pub engine: Option<String>,
+    /// Hugging Face weights (safetensors) for vLLM / SGLang when the model's manifest names none
+    #[arg(long)]
+    pub hf_repo: Option<String>,
+    /// (terrabeam engines) print the engine ranking and stop
+    #[arg(long, hide = true)]
+    pub list_engines: bool,
+    /// (terrabeam engines) the ranking as JSON
+    #[arg(long, hide = true)]
+    pub json: bool,
     /// extra llama-server arguments (after --)
     #[arg(last = true)]
     pub extra: Vec<String>,
@@ -521,7 +534,63 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
         // the model's ledger / tools / memory settings carry over
         ..m.harness.clone().unwrap_or_default()
     });
+    // the engine: forced, or the fastest that can run this model here
+    let forced = a.engine.as_deref().filter(|e| *e != "auto").and_then(engine::Engine::parse);
+    let env = engine::Env::detect(&home);
+    let ctx_hf = want_ctx.map(|x| x as u64).unwrap_or((m.context as u64).min(131_072));
+    let weights_of = |e: engine::Engine| -> String {
+        if e.is_python() { engine::hf_spec(&m, e, a.hf_repo.as_deref()).map(|s| s.repo).unwrap_or_default() } else { q.file.clone() }
+    };
+    let keys: Vec<(engine::Engine, String)> = engine::ALL.iter().map(|e| (*e, engine::machine_key(&m.name, &weights_of(*e), &h))).collect();
+    let measured = engine::measured_for(&home, &keys);
+    let gguf_gpu = (!m.quants.is_empty()).then(|| q.gpu_bytes());
+    let mut cands = engine::rank(&h, &env, &m, ctx_hf, gguf_gpu, a.hf_repo.as_deref(), &measured);
+    if ad.is_some() || a.llama_server.is_some() {
+        // adapters and a given llama-server binary are llama.cpp features
+        for c in cands.iter_mut().filter(|c| c.engine.is_python()) {
+            c.ok = false;
+            c.why = if ad.is_some() { "adapters run on llama.cpp".into() } else { "--llama-server given".into() };
+        }
+        cands.sort_by(|a, b| b.ok.cmp(&a.ok).then(b.measured.cmp(&a.measured)).then(b.score.total_cmp(&a.score)));
+    }
+    if a.list_engines {
+        if a.json {
+            let v: Vec<serde_json::Value> = cands
+                .iter()
+                .map(|x| serde_json::json!({"engine": x.engine.name(), "ok": x.ok, "score": x.score, "measured": x.measured, "why": x.why, "tp": x.tp,
+                    "key": engine::machine_key(&m.name, &weights_of(x.engine), &h)}))
+                .collect();
+            println!("{}", serde_json::to_string(&v)?);
+        } else {
+            println!("{} on {}", m.name, h.describe());
+            print_engine_env(&env);
+            let mut i = 0;
+            for x in &cands {
+                let tag = if x.ok {
+                    i += 1;
+                    format!("{i}.")
+                } else {
+                    "-".into()
+                };
+                let how = match (x.ok, x.measured) {
+                    (true, true) => format!("  [measured {:.0} tok/s]", x.score),
+                    (true, false) => format!("  [rule of thumb {:.1}; `terrabeam bench` measures]", x.score),
+                    _ => String::new(),
+                };
+                println!("  {tag:<3} {:<10} {:<5} {}{how}", x.engine.name(), if x.ok { "runs" } else { "no" }, x.why);
+            }
+        }
+        return Ok(());
+    }
+    let chosen = engine::choose(&cands, forced).map_err(|e| anyhow::anyhow!(e))?;
+    let why = cands.iter().find(|c| c.engine == chosen).map(|c| format!("{}{}", c.why, if c.measured { format!(", measured {:.0} tok/s", c.score) } else { String::new() })).unwrap_or_default();
+    eprintln!("terrabeam: engine {} ({why}){}", chosen.name(), if forced.is_some() { ", as asked" } else { "" });
     if a.dry_run {
+        println!(
+            "engine:   {} ({why}); others: {}",
+            chosen.name(),
+            cands.iter().filter(|c| c.engine != chosen).map(|c| format!("{} {}", c.engine.name(), if c.ok { "ok".to_string() } else { format!("no: {}", c.why) })).collect::<Vec<_>>().join("; ")
+        );
         let spec = m.engram.clone().unwrap_or_default();
         if let Some(x) = &ad {
             println!("adapter:  {} ({}, scale {}){}", x.name, x.file, x.scale, if x.description.is_empty() { String::new() } else { format!(" - {}", x.description) });
@@ -556,106 +625,157 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
         }
         return Ok(());
     }
-    let gguf = files.get(&q, &c).await?;
-    let gpu = matches!(h.accel, hw::Accel::Cuda { .. } | hw::Accel::Metal | hw::Accel::Vulkan);
-    let mtp = match (&m.mtp, gpu && !a.no_mtp) {
-        (Some(d), true) => Some((files.get_file(&d.file, Some(d.bytes), d.sha256.as_deref(), &c).await?, d.n_max)),
-        _ => None,
-    };
-    let adapter = match &ad {
-        Some(x) => Some((x.name.clone(), files.get_file(&x.file, Some(x.bytes), x.sha256.as_deref(), &c).await?, x.scale)),
-        None => None,
-    };
-    let mmproj = match (&m.mmproj, a.no_vision || given(&["--mmproj", "-mm", "--no-mmproj"])) {
-        (Some(v), false) => Some(files.get_file(&v.file, Some(v.bytes), v.sha256.as_deref(), &c).await?),
-        _ => None,
-    };
-    let server = match &a.llama_server {
-        Some(p) => p.clone(),
-        None => {
-            let (repo, tag) = llama_src(&m);
-            if m.loop_cfg.is_some() && repo == DEFAULT_LLAMA_REPO {
-                eprintln!("terrabeam: warning: {} declares a looped band but its manifest pins upstream llama.cpp; the loop needs a \
-                           build with the loop runtime (set llama_repo in tablinum.json, or pass --llama-server)", m.name);
-            }
-            ensure_llama(&c, &home, &h, &repo, &tag).await?
-        }
-    };
     let spec = m.engram.clone().unwrap_or_default();
     let lib = load_library(&c, &home, &a.lib, &spec).await?;
     let (format, k) = fmt_of(&a.lib, &spec);
-    // llama-server on an internal port
+    // the engine's server on an internal port; terrabeam's proxy in front of it
     let iport = free_port()?;
-    let mut args: Vec<String> = vec![
-        "-m".into(), gguf.to_string_lossy().into(), "--jinja".into(), "-c".into(), ctx.to_string(),
-        "--host".into(), "127.0.0.1".into(), "--port".into(), iport.to_string(), "--no-webui".into(), "--alias".into(), m.name.clone(),
-    ];
-    // the model's own sampling defaults; min_p off unless the manifest sets it (llama.cpp's 0.05 is not part of model cards)
-    let mut samp = m.sampling.clone();
-    samp.entry("min_p".into()).or_insert(0.0);
-    for (k_, v) in &samp {
-        let flag = match k_.as_str() { "temperature" => "--temp", "top_p" => "--top-p", "top_k" => "--top-k", "min_p" => "--min-p", "presence_penalty" => "--presence-penalty", "repeat_penalty" => "--repeat-penalty", _ => continue };
-        args.extend([flag.to_string(), v.to_string()]);
-    }
-    if let Some((d, n)) = &mtp {
-        args.extend(["-md".into(), d.to_string_lossy().into(), "-ngld".into(), "99".into(), "--spec-type".into(), "draft-mtp".into(),
-            "--spec-draft-n-max".into(), n.to_string()]);
-    }
-    if let Some((_, f, scale)) = &adapter {
-        args.extend(["--lora-scaled".into(), format!("{}:{scale}", f.to_string_lossy())]);
-    }
-    if let Some(ot) = host_ot(&m.host_tensors).filter(|_| gpu && !given(&["-ot", "--override-tensor"])) {
-        args.extend(["-ot".into(), ot]);
-    }
-    if let Some(p) = &mmproj {
-        args.extend(["--mmproj".into(), p.to_string_lossy().into()]);
-    }
-    if let Some(kv) = kv.as_deref().filter(|_| extra_kv.is_none()) {
-        args.extend(["-ctk".into(), kv.into(), "-ctv".into(), kv.into()]);
-        if !given(&["-fa", "--flash-attn"]) {
-            args.extend(["-fa".into(), "on".into()]); // a quantized V cache needs flash attention
-        }
-    }
-    args.extend(long_ctx_args(ctx, h.ram_mib, &a.extra));
-    args.extend(a.extra.iter().cloned());
     let logf = home.join("logs");
     std::fs::create_dir_all(&logf)?;
-    let log = std::fs::File::create(logf.join("llama-server.log"))?;
-    let bindir = server.parent().unwrap_or(Path::new(".")).to_path_buf();
-    let mut cmd = tokio::process::Command::new(&server);
-    cmd.args(&args).stdout(log.try_clone()?).stderr(log).kill_on_drop(true);
-    if h.os == "linux" {
-        let lp = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
-        cmd.env("LD_LIBRARY_PATH", format!("{}{}{lp}", bindir.display(), if lp.is_empty() { "" } else { ":" }));
-    }
-    let mut child = cmd.spawn().with_context(|| format!("start {}", server.display()))?;
-    eprintln!("terrabeam: starting llama-server ({}{}), log {}", q.name, if mtp.is_some() { " + MTP draft" } else { "" }, logf.join("llama-server.log").display());
+    let (mut child, label, server_log) = if chosen.is_python() {
+        let es = engine::hf_spec(&m, chosen, a.hf_repo.as_deref()).context("no Hugging Face weights for this engine")?;
+        let inst = env.installed.iter().find(|i| i.engine == chosen).context("engine not installed")?;
+        let tp = cands.iter().find(|x| x.engine == chosen).map(|x| x.tp).unwrap_or(1);
+        let names: Vec<String> = h.gpus.iter().map(|g| g.0.clone()).collect();
+        let (prog, args) = engine::python_server(chosen, &inst.python, &es, &m.name, iport, ctx_hf, tp, kv_user.as_deref(), &names, &a.extra);
+        let lp = logf.join(format!("{}.log", chosen.name()));
+        let log = std::fs::File::create(&lp)?;
+        let mut cmd = tokio::process::Command::new(&prog);
+        // its own process group: vLLM / SGLang run worker processes and signal their whole group on shutdown
+        cmd.args(&args).stdout(log.try_clone()?).stderr(log).kill_on_drop(true).process_group(0);
+        let child = cmd.spawn().with_context(|| format!("start {} with {}", chosen.name(), prog.display()))?;
+        eprintln!("terrabeam: starting {} {} ({}, tensor parallel {tp}, {ctx_hf} tokens), log {}", chosen.name(), inst.version, es.repo, lp.display());
+        (child, format!("{} ({} on {})", m.name, es.repo, chosen.name()), lp)
+    } else {
+        // the Vulkan build on a machine whose native build is another one
+        let hv = if chosen == engine::Engine::Vulkan { hw::Hw { accel: hw::Accel::Vulkan, ..h.clone() } } else { h.clone() };
+        let gguf = files.get(&q, &c).await?;
+        let gpu = matches!(h.accel, hw::Accel::Cuda { .. } | hw::Accel::Metal | hw::Accel::Vulkan);
+        let mtp = match (&m.mtp, gpu && !a.no_mtp) {
+            (Some(d), true) => Some((files.get_file(&d.file, Some(d.bytes), d.sha256.as_deref(), &c).await?, d.n_max)),
+            _ => None,
+        };
+        let adapter = match &ad {
+            Some(x) => Some((x.name.clone(), files.get_file(&x.file, Some(x.bytes), x.sha256.as_deref(), &c).await?, x.scale)),
+            None => None,
+        };
+        let mmproj = match (&m.mmproj, a.no_vision || given(&["--mmproj", "-mm", "--no-mmproj"])) {
+            (Some(v), false) => Some(files.get_file(&v.file, Some(v.bytes), v.sha256.as_deref(), &c).await?),
+            _ => None,
+        };
+        let server = match &a.llama_server {
+            Some(p) => p.clone(),
+            None => {
+                let (repo, tag) = llama_src(&m);
+                if m.loop_cfg.is_some() && repo == DEFAULT_LLAMA_REPO {
+                    eprintln!("terrabeam: warning: {} declares a looped band but its manifest pins upstream llama.cpp; the loop needs a \
+                               build with the loop runtime (set llama_repo in tablinum.json, or pass --llama-server)", m.name);
+                }
+                ensure_llama(&c, &home, &hv, &repo, &tag).await?
+            }
+        };
+        let mut args: Vec<String> = vec![
+            "-m".into(), gguf.to_string_lossy().into(), "--jinja".into(), "-c".into(), ctx.to_string(),
+            "--host".into(), "127.0.0.1".into(), "--port".into(), iport.to_string(), "--no-webui".into(), "--alias".into(), m.name.clone(),
+        ];
+        // the model's own sampling defaults; min_p off unless the manifest sets it (llama.cpp's 0.05 is not part of model cards)
+        let mut samp = m.sampling.clone();
+        samp.entry("min_p".into()).or_insert(0.0);
+        for (k_, v) in &samp {
+            let flag = match k_.as_str() { "temperature" => "--temp", "top_p" => "--top-p", "top_k" => "--top-k", "min_p" => "--min-p", "presence_penalty" => "--presence-penalty", "repeat_penalty" => "--repeat-penalty", _ => continue };
+            args.extend([flag.to_string(), v.to_string()]);
+        }
+        if let Some((d, n)) = &mtp {
+            args.extend(["-md".into(), d.to_string_lossy().into(), "-ngld".into(), "99".into(), "--spec-type".into(), "draft-mtp".into(),
+                "--spec-draft-n-max".into(), n.to_string()]);
+        }
+        if let Some((_, f, scale)) = &adapter {
+            args.extend(["--lora-scaled".into(), format!("{}:{scale}", f.to_string_lossy())]);
+        }
+        if let Some(ot) = host_ot(&m.host_tensors).filter(|_| gpu && !given(&["-ot", "--override-tensor"])) {
+            args.extend(["-ot".into(), ot]);
+        }
+        if let Some(p) = &mmproj {
+            args.extend(["--mmproj".into(), p.to_string_lossy().into()]);
+        }
+        if let Some(kv) = kv.as_deref().filter(|_| extra_kv.is_none()) {
+            args.extend(["-ctk".into(), kv.into(), "-ctv".into(), kv.into()]);
+            if !given(&["-fa", "--flash-attn"]) {
+                args.extend(["-fa".into(), "on".into()]); // a quantized V cache needs flash attention
+            }
+        }
+        args.extend(long_ctx_args(ctx, h.ram_mib, &a.extra));
+        args.extend(a.extra.iter().cloned());
+        let log = std::fs::File::create(logf.join("llama-server.log"))?;
+        let bindir = server.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let mut cmd = tokio::process::Command::new(&server);
+        cmd.args(&args).stdout(log.try_clone()?).stderr(log).kill_on_drop(true);
+        if h.os == "linux" {
+            let lp = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
+            cmd.env("LD_LIBRARY_PATH", format!("{}{}{lp}", bindir.display(), if lp.is_empty() { "" } else { ":" }));
+        }
+        let child = cmd.spawn().with_context(|| format!("start {}", server.display()))?;
+        eprintln!("terrabeam: starting llama-server ({}{}), log {}", q.name, if mtp.is_some() { " + MTP draft" } else { "" }, logf.join("llama-server.log").display());
+        let label = match &adapter {
+            Some((n, _, _)) => format!("{} ({} + {n})", m.name, q.name),
+            None => format!("{} ({})", m.name, q.name),
+        };
+        (child, label, logf.join("llama-server.log"))
+    };
     let upstream = format!("http://127.0.0.1:{iport}");
     let t0 = Instant::now();
+    // a Python engine downloads its weights on the first run: allow longer
+    let limit = if chosen.is_python() { 3 * 3600 } else { 1800 };
     loop {
         if let Some(st) = child.try_wait()? {
-            bail!("llama-server exited ({st}) while loading; see {}", logf.join("llama-server.log").display());
+            bail!("{} exited ({st}) while loading; see {}", chosen.name(), server_log.display());
         }
         if c.get(format!("{upstream}/health")).timeout(Duration::from_secs(2)).send().await.map(|r| r.status().is_success()).unwrap_or(false) {
             break;
         }
-        if t0.elapsed() > Duration::from_secs(1800) {
-            bail!("llama-server did not become ready in 30 min");
+        if t0.elapsed() > Duration::from_secs(limit) {
+            bail!("{} did not become ready in {} min; see {}", chosen.name(), limit / 60, server_log.display());
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     let mem = Arc::new(memory::Memory::open(&home, a.lib.memory));
-    let label = match &adapter {
-        Some((n, _, _)) => format!("{} ({} + {n})", m.name, q.name),
-        None => format!("{} ({})", m.name, q.name),
-    };
     let spec = adapter_harness.as_ref().or(m.harness.as_ref());
     let hh = with_spec(&a.harness, spec);
     let ledger = load_ledger(&c, &home, &hh, &mem).await?;
     let px = Arc::new(build_px(upstream, lib, format, k, label, mem, &hh, spec, true, ledger)?);
     let res = serve_px(px, &a.host, a.port, Some(&mut child)).await;
+    if chosen.is_python() {
+        stop_group(&mut child).await;
+    }
     child.kill().await.ok(); // also on SIGTERM: a stopped runner must not leave its llama-server behind
     res
+}
+
+/// Stop a server started in its own process group and every worker it spawned: SIGTERM to the group, SIGKILL after 20 s.
+async fn stop_group(child: &mut tokio::process::Child) {
+    let Some(pid) = child.id() else { return };
+    let sig = |s: &str| {
+        let _ = std::process::Command::new("kill").args([s, "--", &format!("-{pid}")]).stderr(std::process::Stdio::null()).status();
+    };
+    sig("-TERM");
+    for _ in 0..40 {
+        if child.try_wait().ok().flatten().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    sig("-KILL");
+}
+
+/// Installed Python engines, the Vulkan loader and the GPUs' compute capability, for `terrabeam engines`.
+pub fn print_engine_env(env: &engine::Env) {
+    let py: Vec<String> = env.installed.iter().map(|i| format!("{} {} ({})", i.engine.name(), i.version, i.python.display())).collect();
+    println!(
+        "installed: {}; Vulkan loader: {}{}",
+        if py.is_empty() { "no vLLM / SGLang (terrabeam engines install vllm|sglang, or TERRABEAM_VLLM / TERRABEAM_SGLANG=<python>)".to_string() } else { py.join(", ") },
+        if env.vulkan { "yes" } else { "no" },
+        if env.sm.is_empty() { String::new() } else { format!("; compute capability {}", env.sm.iter().map(|s| format!("{}.{}", s.0, s.1)).collect::<Vec<_>>().join(", ")) }
+    );
 }
 
 /// `-ot` value that keeps the manifest's host tensors in system RAM ("pat1=CPU,pat2=CPU"); None when there are none.
@@ -784,6 +904,7 @@ fn generic_manifest(name: &str, quants: Vec<Quant>) -> Manifest {
         sampling: Default::default(), // llama-server uses the model's own recommended sampling from the GGUF when present
         loop_cfg: None,
         formats: Default::default(),
+        engines: Default::default(),
         engram: Some(EngramSpec::default()),
         harness: None,
         adapters: vec![],

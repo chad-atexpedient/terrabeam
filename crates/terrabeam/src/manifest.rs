@@ -41,6 +41,9 @@ pub struct Manifest {
     pub loop_cfg: Option<LoopSpec>,
     #[serde(default)]
     pub formats: BTreeMap<String, serde_json::Value>,
+    /// Hugging Face weights for vLLM / SGLang, by engine name ("vllm", "sglang") or "hf" for both (terrabeam 0.6)
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub engines: BTreeMap<String, EngineSpec>,
     #[serde(default)]
     pub engram: Option<EngramSpec>,
     /// the serving setup the model was trained in (terrabeam warns when it runs the model differently)
@@ -143,6 +146,21 @@ pub struct HarnessSpec {
     /// memory notes recalled per request
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_k: Option<usize>,
+}
+
+/// Weights a Python engine (vLLM, SGLang) serves: a Hugging Face repo with safetensors, e.g.
+/// {"repo": "expedient-ai/CTRL-35B-A3B", "bytes": 70000000000, "args": ["--trust-remote-code"]}.
+#[derive(Clone, Debug, Deserialize, Serialize, Default)]
+pub struct EngineSpec {
+    pub repo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    /// size of the weights (for the VRAM fit); when absent, the BF16 GGUF's size is used
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    /// extra server arguments for this engine
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
 }
 
 /// `harness.ledger` in tablinum.json, e.g. {"mode": "auto", "k": 6, "k_doc": 12, "hops": 2}.
