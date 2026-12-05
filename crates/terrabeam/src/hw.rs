@@ -102,7 +102,7 @@ pub fn detect() -> Hw {
 }
 
 /// CUDA_VISIBLE_DEVICES as GPU indices (None when unset or not plain indices, e.g. UUIDs)
-fn visible_gpus() -> Option<Vec<usize>> {
+pub(crate) fn visible_gpus() -> Option<Vec<usize>> {
     parse_visible(&std::env::var("CUDA_VISIBLE_DEVICES").ok()?)
 }
 
@@ -179,9 +179,19 @@ pub fn llama_asset_fallbacks(hw: &Hw, tag: &str) -> Vec<Vec<String>> {
         }
     };
     match (hw.os, hw.arch, &hw.accel) {
-        ("linux", "x86_64", Accel::Cuda { .. }) => vec![
-            vec![format!("llama-{tag}-bin-ubuntu-cuda-12.8-x64.tar.gz"), format!("cudart-llama-{tag}-bin-ubuntu-cuda-12.8-x64.tar.gz")],
-            cpu("linux", "x86_64"),
+        ("linux", "x86_64", Accel::Cuda { cuda }) => {
+            // newer releases ship CUDA 13.5 instead of 13.4 builds; a 13.x driver runs either (minor-version compatibility)
+            let mut v = vec![];
+            if *cuda >= (13, 0) {
+                v.push(vec![format!("llama-{tag}-bin-ubuntu-cuda-13.5-x64.tar.gz"), format!("cudart-llama-{tag}-bin-ubuntu-cuda-13.5-x64.tar.gz")]);
+            }
+            v.push(vec![format!("llama-{tag}-bin-ubuntu-cuda-12.8-x64.tar.gz"), format!("cudart-llama-{tag}-bin-ubuntu-cuda-12.8-x64.tar.gz")]);
+            v.push(cpu("linux", "x86_64"));
+            v
+        }
+        ("linux", "aarch64", Accel::Cuda { .. }) => vec![
+            vec![format!("llama-{tag}-bin-ubuntu-cuda-13.5-arm64.tar.gz"), format!("cudart-llama-{tag}-bin-ubuntu-cuda-13.5-arm64.tar.gz")],
+            cpu("linux", "aarch64"),
         ],
         ("linux", a, _) => vec![cpu("linux", a)],
         ("windows", _, _) => vec![cpu("windows", "x86_64")],
@@ -195,6 +205,16 @@ mod tests {
 
     fn hw(os: &'static str, arch: &'static str, accel: Accel) -> Hw {
         Hw { os, arch, accel, gpus: vec![], ram_mib: 65536, gpu_free_mib: vec![], ram_avail_mib: 0 }
+    }
+
+    #[test]
+    fn cuda_fallbacks_try_13_5_then_12_8() {
+        let h = Hw { os: "linux", arch: "x86_64", accel: Accel::Cuda { cuda: (13, 4) }, gpus: vec![], ram_mib: 0, gpu_free_mib: vec![], ram_avail_mib: 0 };
+        let fb = llama_asset_fallbacks(&h, "b13002");
+        assert_eq!(fb[0][0], "llama-b13002-bin-ubuntu-cuda-13.5-x64.tar.gz");
+        assert_eq!(fb[1][0], "llama-b13002-bin-ubuntu-cuda-12.8-x64.tar.gz");
+        let old = Hw { accel: Accel::Cuda { cuda: (12, 8) }, ..h };
+        assert_eq!(llama_asset_fallbacks(&old, "b13002")[0][0], "llama-b13002-bin-ubuntu-cuda-12.8-x64.tar.gz");
     }
 
     #[test]
@@ -219,8 +239,9 @@ mod tests {
     fn falls_back_to_cuda_12_8_then_cpu() {
         let t = "mbloop-b1";
         let fb = llama_asset_fallbacks(&hw("linux", "x86_64", Accel::Cuda { cuda: (13, 5) }), t);
-        assert_eq!(fb[0][0], "llama-mbloop-b1-bin-ubuntu-cuda-12.8-x64.tar.gz");
-        assert_eq!(fb[1], vec!["llama-mbloop-b1-bin-ubuntu-x64.tar.gz"]);
+        assert_eq!(fb[0][0], "llama-mbloop-b1-bin-ubuntu-cuda-13.5-x64.tar.gz");
+        assert_eq!(fb[1][0], "llama-mbloop-b1-bin-ubuntu-cuda-12.8-x64.tar.gz");
+        assert_eq!(fb[2], vec!["llama-mbloop-b1-bin-ubuntu-x64.tar.gz"]);
         assert_eq!(llama_asset_fallbacks(&hw("windows", "x86_64", Accel::Vulkan), t), vec![vec!["llama-mbloop-b1-bin-win-cpu-x64.zip".to_string()]]);
         assert!(llama_asset_fallbacks(&hw("macos", "aarch64", Accel::Metal), t).is_empty());
     }

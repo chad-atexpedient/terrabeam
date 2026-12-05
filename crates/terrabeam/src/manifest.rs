@@ -41,6 +41,9 @@ pub struct Manifest {
     pub loop_cfg: Option<LoopSpec>,
     #[serde(default)]
     pub formats: BTreeMap<String, serde_json::Value>,
+    /// Hugging Face weights for vLLM / SGLang, by engine name ("vllm", "sglang") or "hf" for both (terrabeam 0.6)
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub engines: BTreeMap<String, EngineSpec>,
     #[serde(default)]
     pub engram: Option<EngramSpec>,
     /// the serving setup the model was trained in (terrabeam warns when it runs the model differently)
@@ -49,6 +52,23 @@ pub struct Manifest {
     /// LoRA adapters for this model, e.g. one per agent app (`terrabeam run <repo> --adapter opencode`)
     #[serde(default)]
     pub adapters: Vec<Adapter>,
+    /// tensor-name patterns llama-server keeps in system RAM on a GPU machine (`-ot <pattern>=CPU`), e.g. Qwen4's
+    /// 20B-parameter n-gram table (`per_layer_token_embd`): a lookup table read a few rows per token, so keeping it in RAM
+    /// costs little speed and frees most of a GPU. Each quant's `host_bytes` says how much of its file this is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_tensors: Vec<String>,
+    /// vision projector for image input (`--mmproj`); `--no-vision` leaves it out
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mmproj: Option<FileSpec>,
+}
+
+/// A file in the model repo with its size and, when known, its SHA-256.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct FileSpec {
+    pub file: String,
+    pub bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, Default)]
@@ -128,6 +148,21 @@ pub struct HarnessSpec {
     pub mem_k: Option<usize>,
 }
 
+/// Weights a Python engine (vLLM, SGLang) serves: a Hugging Face repo with safetensors, e.g.
+/// {"repo": "expedient-ai/CTRL-35B-A3B", "bytes": 70000000000, "args": ["--trust-remote-code"]}.
+#[derive(Clone, Debug, Deserialize, Serialize, Default)]
+pub struct EngineSpec {
+    pub repo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    /// size of the weights (for the VRAM fit); when absent, the BF16 GGUF's size is used
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    /// extra server arguments for this engine
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+}
+
 /// `harness.ledger` in tablinum.json, e.g. {"mode": "auto", "k": 6, "k_doc": 12, "hops": 2}.
 #[derive(Clone, Debug, Deserialize, Serialize, Default)]
 pub struct LedgerSpec {
@@ -146,6 +181,9 @@ pub struct LedgerSpec {
     pub supersede: Option<crate::ledger::Supersede>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tail: Option<crate::ledger::Tail>,
+    /// the evidence ledger ahead of the excerpts (default on)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -200,10 +238,24 @@ pub struct Quant {
     /// false = only on request (--quant), e.g. BF16 when Q8_0 has the same KLD at half the size
     #[serde(default = "yes")]
     pub auto: bool,
+    /// bytes of this file in the manifest's `host_tensors` (kept in system RAM on a GPU machine, so not counted against VRAM)
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub host_bytes: u64,
+}
+
+impl Quant {
+    /// bytes that go to the GPU(s) when the manifest's host tensors stay in RAM
+    pub fn gpu_bytes(&self) -> u64 {
+        self.bytes.saturating_sub(self.host_bytes)
+    }
 }
 
 fn yes() -> bool {
     true
+}
+
+fn is_zero(x: &u64) -> bool {
+    *x == 0
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

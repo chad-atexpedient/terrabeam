@@ -69,6 +69,40 @@ The response header `x-engram-sources` lists the passages the model was given.
 Step-by-step setup for **Open WebUI**, **LM Studio**, **Ollama**, **Claude Code**, **Claude Desktop**, **Cursor**,
 **Continue**, **Cline**, **opencode** and **Python** is in **[docs/harnesses.md](docs/harnesses.md)**.
 
+## The fastest engine on your machine
+
+`terrabeam run` serves a model with the engine that is fastest on your machine: **llama.cpp** (CUDA, Metal or CPU builds),
+**llama.cpp on Vulkan** (AMD and Intel GPUs, and as an alternative on NVIDIA), **vLLM** or **SGLang**. terrabeam's proxy sits in
+front of whichever one runs, so memory, the library and the ledger work the same on all of them, and each keeps follow-up
+questions cached (llama.cpp's prompt cache, vLLM's prefix caching, SGLang's radix cache).
+
+```sh
+terrabeam engines unsloth/Qwen3-8B-GGUF --hf-repo Qwen/Qwen3-8B   # which engines can run it here, and why not the others
+terrabeam bench unsloth/Qwen3-8B-GGUF --hf-repo Qwen/Qwen3-8B     # measure each one; run --engine auto then picks the fastest
+terrabeam engines install sglang                                  # vLLM / SGLang in a private venv (uv or pip)
+terrabeam run unsloth/Qwen3-8B-GGUF --engine vllm --hf-repo Qwen/Qwen3-8B   # or choose one yourself
+```
+
+- **What runs where.** llama.cpp serves GGUF files, including quants small enough for a laptop. vLLM and SGLang serve the
+  Hugging Face weights (a model's manifest names them, or `--hf-repo`) on NVIDIA GPUs from compute capability 7.0, when the
+  weights and the context fit in VRAM. Looped models and adapters run on llama.cpp.
+- **How it picks.** Measured speed when `terrabeam bench` has measured the model on this machine (saved in `engines.json`), else a
+  rule of thumb. One user's decoding is bound by the bytes read per token, so the rule weighs weight size first: vLLM and SGLang
+  lead when their weights are about as small as the GGUF (FP8, AWQ), llama.cpp leads against BF16 weights twice its file's size.
+- **What `bench` measures.** A standard turn through the proxy (a fresh ~4K-token prompt, 256 tokens out, after a full-length
+  warm-up), three times: prefill and decode speed, the turn's tokens per second (the ranking figure), and a follow-up's time to
+  first token, which shows the prefix cache working.
+
+| Model, GPU | Engine | Turn tok/s | Prefill tok/s | Decode tok/s | Follow-up first token |
+|---|---|---|---|---|---|
+| Qwen3-8B, one L40S 48 GB | llama.cpp CUDA (Q8_0, 8.7 GB) | **955** | 6,167 | 74.6 | 0.06 s |
+| | SGLang (BF16, 16.4 GB) | 643 | 10,457 | 45.6 | 0.12 s |
+| Qwen3-0.6B, one RTX A2000 12 GB | llama.cpp CUDA (Q8_0) | **2,109** | 8,870 | 183 | 0.05 s |
+| | vLLM 0.34 (BF16) | 1,917 | 16,900 | 145 | 0.05 s |
+| | llama.cpp Vulkan (Q8_0) | 1,659 | 5,030 | 162 | 0.05 s |
+
+vLLM and SGLang prefill fastest; with BF16 weights twice the size of a Q8_0 file, one user's decoding is faster on llama.cpp.
+
 ## Long-conversation memory
 
 A model that "forgets" what was said a million tokens ago usually has not lost the ability to read it: handed the right
@@ -91,6 +125,15 @@ terrabeam run unsloth/Qwen3-8B-GGUF --ledger auto --ledger-window 64K  # convers
 - **Per request.** Header `X-Ledger: off` (or `"ledger": false`) turns it off; `X-Ledger-Window: 64K` sets the window;
   the response header `x-terrabeam-ledger` reports what was indexed and retrieved.
 - **Tools.** `--ledger tool` gives the model a `recall_conversation` tool instead; `--ledger both` does both.
+- **Evidence ledger (0.5).** Alongside the excerpts, the ledger keeps the conversation's *records*: rows of uploaded tables
+  (re-uploaded reports replace older rows), `Key: value` terms of attached documents, org charts and process diagrams, and
+  changes stated in passing ("the budget for M-2027215 was raised to $416,000", "we added a legal step after finance
+  approval"). For each question it adds, ahead of the excerpts, the **current value** of what is asked with the turn it comes
+  from and the values it replaced, and computes sums, differences and "top N by amount" rankings itself. Rule-based, on the
+  CPU, incremental like the index. On by default; `--ledger-evidence off` or header `X-Ledger-Evidence: off` turns it off.
+  On the workbench benchmark (six departments, 8K to 256K tokens, held-out seed), Moon-Beam 2 answers 89.6% with it against
+  65.0% with excerpts alone (paired, n = 432): calculations 19% → 92%, deliverables built from current values 30% → 80%,
+  corrected values 64% → 90%.
 
 **Measured on [Staircase](bench/staircase)**, a business conversation that grows from 8K tokens to each model's maximum context,
 with every task asked three ways on the same cached history: the model alone, through the ledger, and with the gold evidence
@@ -188,6 +231,10 @@ the question, such as a name or place; common words like "what" or "my" don't co
   this off; for `proxy`, turn it on with `--keep-reasoning`).
 - **Adapters per app.** A model's `tablinum.json` can list LoRA adapters, for example one trained for a particular
   agent app. `terrabeam run <model> --adapter <name>` loads it on top of the same GGUF.
+- **Big lookup tables stay in RAM.** A manifest can name tensors to keep in system memory on a GPU machine
+  (`host_tensors`, e.g. Qwen4's 20B-parameter n-gram table `per_layer_token_embd`). terrabeam passes
+  `-ot <pattern>=CPU` and counts only the rest of each quant against VRAM, so Qwen4-35B-A3B's Q8_0 fits a 48 GB GPU
+  with a long context. A vision projector (`mmproj`) loads too; `--no-vision` leaves it out.
 - **The harness has a version.** Every response carries `x-terrabeam-harness`, for example
   `tb1;inject=tablinum;k=3;tool=none;reasoning=keep`: the injection layout, passages per question, library tool and
   reasoning handling. When you run a model differently from how it was trained, terrabeam says so at startup.
@@ -247,7 +294,9 @@ See [DESIGN.md](DESIGN.md) for details.
 
 | Command | What it does |
 |---|---|
-| `terrabeam run <model>` | Runs a model with the library and memory. Flags: `--quant`, `--pack`, `--tables`, `--memory`, `--no-engram`, `--library-tool`, `--client-reasoning`, `--adapter`, `--record`, `--cpu`, `--ctx`, `--kv`, `--save`, `--ledger`, `--ledger-window`, `--port`, `-- <llama-server args>` |
+| `terrabeam run <model>` | Runs a model with the library and memory. Flags: `--quant`, `--pack`, `--tables`, `--memory`, `--no-engram`, `--library-tool`, `--client-reasoning`, `--adapter`, `--record`, `--cpu`, `--ctx`, `--kv`, `--save`, `--ledger`, `--ledger-window`, `--ledger-evidence`, `--engine`, `--hf-repo`, `--port`, `-- <engine args>` |
+| `terrabeam engines [<model>]` | Lists the engines that can serve a model here, fastest first, with the reason for each one that cannot; `engines install vllm\|sglang` sets one up |
+| `terrabeam bench <model>` | Measures each engine that can run the model here and saves the result for `--engine auto` (`--engines`, `--repeats`, `--prompt-tokens`, `--gen`) |
 | `terrabeam proxy --upstream <url>` | Puts the library and memory in front of a server you already run (same flags; `--keep-reasoning` to restore reasoning; `--allow-remote-memory` for a non-local upstream) |
 | `terrabeam env run --tasks <file> --upstream <url>` | Runs tasks through the harness, grades them, and writes per-task solve rates |
 | `terrabeam mcp` | Runs the library (and `--memory`) as an MCP server on stdio (tools: `search_library`, `library_tables`, and `remember` / `recall` with memory) |

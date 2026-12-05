@@ -1,7 +1,10 @@
 //! terrabeam - one-command runner + engram service for Beam models. See DESIGN.md.
 //! `run` (one-command model runner) and `serve` (engram service; drop-in for Rig's router/engram_serve.py + POST /inject).
 mod assemble;
+mod bench;
+mod engine;
 mod env;
+mod evidence;
 mod fetch;
 mod history;
 mod libtools;
@@ -50,6 +53,14 @@ enum Cmd {
     Pack { name: String },
     /// Engram retrieval service: GET /health, GET /search?q=&k=&tables=, POST /inject
     Serve(ServeArgs),
+    /// Which inference engines can serve a model here, fastest first: terrabeam engines [<model> [run options]];
+    /// terrabeam engines install vllm|sglang [version] sets one up in a private venv
+    Engines {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Measure each engine that can run a model here (saved; `run --engine auto` then picks the fastest)
+    Bench(bench::BenchArgs),
     /// Run tasks through the harness (score, calibrate, make training data): terrabeam env run --tasks t.jsonl ...
     Env {
         #[command(subcommand)]
@@ -140,6 +151,31 @@ async fn main() -> Result<()> {
         }
         Cmd::Serve(a) => serve(a).await,
         Cmd::Env { cmd: EnvCmd::Run(a) } => env::env_run(a).await,
+        Cmd::Bench(a) => bench::bench(a).await,
+        Cmd::Engines { args } => {
+            if args.first().map(String::as_str) == Some("install") {
+                let e = args.get(1).and_then(|x| engine::Engine::parse(x)).context("terrabeam engines install vllm|sglang [version]")?;
+                return engine::install(&fetch::home(), e, args.get(2).map(String::as_str));
+            }
+            if args.is_empty() || args[0].starts_with('-') {
+                let h = hw::detect();
+                println!("{}", h.describe());
+                run::print_engine_env(&engine::Env::detect(&fetch::home()));
+                println!("per model: terrabeam engines <model>");
+                return Ok(());
+            }
+            #[derive(Parser)]
+            struct W {
+                #[command(flatten)]
+                r: run::RunArgs,
+            }
+            let json = args.iter().any(|x| x == "--json");
+            let argv = std::iter::once("engines".to_string()).chain(args.into_iter().filter(|x| x != "--json"));
+            let mut w = W::try_parse_from(argv)?;
+            w.r.list_engines = true;
+            w.r.json = json;
+            run::run(w.r).await
+        }
     }
 }
 
