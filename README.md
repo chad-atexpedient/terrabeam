@@ -91,6 +91,15 @@ terrabeam run unsloth/Qwen3-8B-GGUF --ledger auto --ledger-window 64K  # convers
 - **Per request.** Header `X-Ledger: off` (or `"ledger": false`) turns it off; `X-Ledger-Window: 64K` sets the window;
   the response header `x-terrabeam-ledger` reports what was indexed and retrieved.
 - **Tools.** `--ledger tool` gives the model a `recall_conversation` tool instead; `--ledger both` does both.
+- **Evidence ledger (0.5).** Alongside the excerpts, the ledger keeps the conversation's *records*: rows of uploaded tables
+  (re-uploaded reports replace older rows), `Key: value` terms of attached documents, org charts and process diagrams, and
+  changes stated in passing ("the budget for M-2027215 was raised to $416,000", "we added a legal step after finance
+  approval"). For each question it adds, ahead of the excerpts, the **current value** of what is asked with the turn it comes
+  from and the values it replaced, and computes sums, differences and "top N by amount" rankings itself. Rule-based, on the
+  CPU, incremental like the index. On by default; `--ledger-evidence off` or header `X-Ledger-Evidence: off` turns it off.
+  On the workbench benchmark (six departments, 8K to 256K tokens, held-out seed), Moon-Beam 2 answers 89.6% with it against
+  65.0% with excerpts alone (paired, n = 432): calculations 19% → 92%, deliverables built from current values 30% → 80%,
+  corrected values 64% → 90%.
 
 **Measured on [Staircase](bench/staircase)**, a business conversation that grows from 8K tokens to each model's maximum context,
 with every task asked three ways on the same cached history: the model alone, through the ledger, and with the gold evidence
@@ -251,7 +260,7 @@ See [DESIGN.md](DESIGN.md) for details.
 
 | Command | What it does |
 |---|---|
-| `terrabeam run <model>` | Runs a model with the library and memory. Flags: `--quant`, `--pack`, `--tables`, `--memory`, `--no-engram`, `--library-tool`, `--client-reasoning`, `--adapter`, `--record`, `--cpu`, `--ctx`, `--kv`, `--save`, `--ledger`, `--ledger-window`, `--port`, `-- <llama-server args>` |
+| `terrabeam run <model>` | Runs a model with the library and memory. Flags: `--quant`, `--pack`, `--tables`, `--memory`, `--no-engram`, `--library-tool`, `--client-reasoning`, `--adapter`, `--record`, `--cpu`, `--ctx`, `--kv`, `--save`, `--ledger`, `--ledger-window`, `--ledger-evidence`, `--port`, `-- <llama-server args>` |
 | `terrabeam proxy --upstream <url>` | Puts the library and memory in front of a server you already run (same flags; `--keep-reasoning` to restore reasoning; `--allow-remote-memory` for a non-local upstream) |
 | `terrabeam env run --tasks <file> --upstream <url>` | Runs tasks through the harness, grades them, and writes per-task solve rates |
 | `terrabeam mcp` | Runs the library (and `--memory`) as an MCP server on stdio (tools: `search_library`, `library_tables`, and `remember` / `recall` with memory) |

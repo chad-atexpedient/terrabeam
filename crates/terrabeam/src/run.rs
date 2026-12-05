@@ -122,6 +122,10 @@ pub struct HarnessArgs {
     /// per request: header X-Ledger-Window (0 = excerpts only) [default: the whole history]
     #[arg(long, value_parser = check_ctx)]
     pub ledger_window: Option<String>,
+    /// the evidence ledger (current values of the conversation's tables, documents, diagrams and changes, sums and rankings
+    /// computed by terrabeam) ahead of the excerpts: on|off; per request: header X-Ledger-Evidence [default: on]
+    #[arg(long, value_parser = ["on", "off"])]
+    pub ledger_evidence: Option<String>,
     /// memory notes recalled per request [default: 3]
     #[arg(long)]
     pub mem_k: Option<usize>,
@@ -219,6 +223,7 @@ pub fn with_spec(h: &HarnessArgs, spec: Option<&HarnessSpec>) -> HarnessArgs {
         o.ledger_min_score = o.ledger_min_score.or(l.min_score);
         o.ledger_supersede = o.ledger_supersede.or(l.supersede);
         o.ledger_tail = o.ledger_tail.or(l.tail);
+        o.ledger_evidence = o.ledger_evidence.or(l.evidence.map(|e| if e { "on" } else { "off" }.to_string()));
     }
     if o.tools.is_none() {
         o.tools = s.tools.clone();
@@ -326,10 +331,18 @@ pub async fn load_ledger(c: &reqwest::Client, home: &Path, h: &HarnessArgs, mem:
             Ok(CtxArg::Tokens(n)) => Some(n as usize),
             _ => None,
         }),
+        evidence: h.ledger_evidence.as_deref() != Some("off"),
         ..Default::default()
     };
     let l = ledger::Ledger::new(cfg, Some(Arc::new(e)), Some(x));
-    eprintln!("terrabeam: session ledger {:?} (k {}, {}, requests from {} chars)", l.cfg.mode, l.cfg.k, l.retrievers(), l.cfg.min_chars);
+    eprintln!(
+        "terrabeam: session ledger {:?} (k {}, {}, requests from {} chars, evidence {})",
+        l.cfg.mode,
+        l.cfg.k,
+        l.retrievers(),
+        l.cfg.min_chars,
+        if l.cfg.evidence { "on" } else { "off" }
+    );
     Ok(Some(Arc::new(l)))
 }
 

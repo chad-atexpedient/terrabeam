@@ -310,6 +310,7 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
     let mh = hdr(&headers, "x-memory").unwrap_or("").to_ascii_lowercase();
     let th = hdr(&headers, "x-library-tool").unwrap_or("").to_ascii_lowercase();
     let lh = hdr(&headers, "x-ledger").unwrap_or("").to_ascii_lowercase();
+    let evh = hdr(&headers, "x-ledger-evidence").unwrap_or("").to_ascii_lowercase();
     let (user, session) = who(&headers, &v);
     let mut extra = vec![("x-terrabeam-harness", px.harness.clone())];
     let mut sources: Vec<String> = vec![];
@@ -343,7 +344,7 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
                         // the turns before the question; a long last turn is a pasted document, its body is indexed too
                         let (t, n) = ledger::conversation_of(msgs);
                         let tr: Vec<(ledger::Role, u32, &str)> = t.iter().map(|(r, j, s)| (*r, *j, s.as_str())).collect();
-                        lg.recall(&key, &tr, n.max(i as u32 + 1), &q, lg.cfg.k)
+                        lg.recall_with(&key, &tr, n.max(i as u32 + 1), &q, lg.cfg.k, lg.cfg.evidence && !is_off(&None, &evh))
                     }))
                 });
                 match rec {
@@ -499,7 +500,7 @@ fn content_len(m: &Value) -> usize {
 
 fn clean(h: &HeaderMap) -> HeaderMap {
     let mut out = h.clone();
-    for k in ["host", "content-length", "x-engram", "x-memory", "x-library-tool", "x-ledger", "x-ledger-window", "connection", "transfer-encoding", "accept-encoding"] {
+    for k in ["host", "content-length", "x-engram", "x-memory", "x-library-tool", "x-ledger", "x-ledger-window", "x-ledger-evidence", "connection", "transfer-encoding", "accept-encoding"] {
         out.remove(k);
     }
     out

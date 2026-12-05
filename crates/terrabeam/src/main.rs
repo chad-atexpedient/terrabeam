@@ -2,6 +2,7 @@
 //! `run` (one-command model runner) and `serve` (engram service; drop-in for Rig's router/engram_serve.py + POST /inject).
 mod assemble;
 mod env;
+mod evidence;
 mod fetch;
 mod history;
 mod libtools;

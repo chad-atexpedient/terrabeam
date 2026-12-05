@@ -163,6 +163,9 @@ pub struct LedgerSpec {
     pub supersede: Option<crate::ledger::Supersede>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tail: Option<crate::ledger::Tail>,
+    /// the evidence ledger ahead of the excerpts (default on)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

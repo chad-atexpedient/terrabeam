@@ -78,11 +78,14 @@ pub struct Cfg {
     /// sliding window: upstream gets the system message, the most recent ~window tokens of history and the last user turn
     /// with excerpts from the whole conversation (None = the full history)
     pub window: Option<usize>,
+    /// the evidence ledger: current values of the conversation's records (tables, documents, diagrams, changes) ahead of the
+    /// excerpts, with sums and rankings computed by terrabeam (see `evidence`)
+    pub evidence: bool,
 }
 
 impl Default for Cfg {
     fn default() -> Self {
-        Cfg { mode: Mode::Off, k: 6, k_doc: 12, min_chars: MIN_CHARS, min_score: 0.0, supersede: Supersede::Mark, hops: 2, max_chars: 4000, tail: Tail::Library, window: None }
+        Cfg { mode: Mode::Off, k: 6, k_doc: 12, min_chars: MIN_CHARS, min_score: 0.0, supersede: Supersede::Mark, hops: 2, max_chars: 4000, tail: Tail::Library, window: None, evidence: true }
     }
 }
 
@@ -125,6 +128,7 @@ struct Sess {
     arena: String,
     ix: MemIndex,
     next_sent: u32,
+    ev: crate::evidence::Evidence,
 }
 
 impl Sess {
@@ -132,7 +136,7 @@ impl Sess {
         &self.arena[c.off..c.off + c.len as usize]
     }
     fn bytes(&self) -> usize {
-        self.arena.len() + self.chunks.len() * 32 + self.ix.bytes()
+        self.arena.len() + self.chunks.len() * 32 + self.ix.bytes() + self.ev.bytes()
     }
 }
 
@@ -161,14 +165,16 @@ pub struct Recall {
     pub sentences: u32,
     /// message count of the conversation (for "turn i of n" labels)
     pub messages: u32,
+    /// evidence lines: current values, computed sums and rankings (ahead of the excerpts)
+    pub facts: Vec<String>,
 }
 
 impl Recall {
     pub fn header(&self) -> String {
         let turns: Vec<String> = self.hits.iter().map(|h| (h.turn + 1).to_string()).collect();
         format!(
-            "chunks={};turns={};new_turns={};hits={};hit_turns={};ingest_ms={};recall_ms={}",
-            self.chunks, self.turns, self.new_turns, self.hits.len(), turns.join(","), self.ingest_ms, self.recall_ms
+            "chunks={};turns={};new_turns={};hits={};hit_turns={};facts={};ingest_ms={};recall_ms={}",
+            self.chunks, self.turns, self.new_turns, self.hits.len(), turns.join(","), self.facts.len(), self.ingest_ms, self.recall_ms
         )
     }
 }
@@ -604,6 +610,11 @@ impl Ledger {
     /// Index the conversation (incrementally) and return the excerpts that answer `question`. `turns` = [`turns_of`], plus
     /// the body of a long last user message as a [`Role::Doc`] turn (then retrieval takes `k_doc` excerpts and `hops` hops).
     pub fn recall(&self, key: &str, turns: &[(Role, u32, &str)], messages: u32, question: &str, k: usize) -> Recall {
+        self.recall_with(key, turns, messages, question, k, self.cfg.evidence)
+    }
+
+    /// [`Ledger::recall`] with the evidence ledger on or off for this request.
+    pub fn recall_with(&self, key: &str, turns: &[(Role, u32, &str)], messages: u32, question: &str, k: usize, evidence: bool) -> Recall {
         let sess = self.session(key);
         // a session whose indexing panicked part-way is rebuilt from scratch, not used half-indexed
         let mut s = sess.lock().unwrap_or_else(|p| {
@@ -613,6 +624,11 @@ impl Ledger {
         });
         let t0 = Instant::now();
         let new_turns = self.sync(&mut s, turns);
+        // the records: the user's own turns and a pasted document (what the assistant said is not a record)
+        if evidence {
+            let ut: Vec<(u32, &str)> = turns.iter().filter(|t| t.0 != Role::Assistant).map(|t| (t.1, t.2)).collect();
+            s.ev.sync(&ut);
+        }
         let ingest_ms = t0.elapsed().as_millis() as u64;
         let t1 = Instant::now();
         let mut out = Recall { chunks: s.chunks.len(), turns: turns.len(), new_turns, ingest_ms, sentences: s.next_sent, messages, ..Default::default() };
@@ -622,6 +638,9 @@ impl Ledger {
         }
         let doc = turns.last().is_some_and(|t| t.0 == Role::Doc);
         out.hits = self.search(&s, question, if doc { self.cfg.k_doc } else { k }, if doc { self.cfg.hops } else { 1 }, doc);
+        if evidence {
+            out.facts = s.ev.answer(question, messages);
+        }
         out.recall_ms = t1.elapsed().as_millis() as u64;
         out
     }
@@ -913,19 +932,22 @@ impl Ledger {
 /// Excerpts as reference passages (oldest first), labelled with where they come from.
 pub fn as_passages(r: &Recall) -> Vec<String> {
     let n = r.messages;
-    r.hits
+    r.facts
         .iter()
-        .map(|h| {
-            let t = h.text.replace('\n', " ");
-            match (h.role, h.replaced_by, h.replaces) {
-                (Role::Doc, _, _) => format!("From the text above (sentence {} of {}): {t}", h.ord + 1, r.sentences),
-                (Role::Assistant, _, _) => format!("Your assistant answered earlier in this conversation (turn {} of {n}): {t}", h.turn + 1),
-                (Role::User, Some(by), _) => format!("You said earlier in this conversation (turn {} of {n}; updated at turn {}): {t}", h.turn + 1, by + 1),
-                (Role::User, None, Some(old)) => format!("You said later in this conversation (turn {} of {n}; latest, updates turn {}): {t}", h.turn + 1, old + 1),
-                (Role::User, None, None) => format!("You said earlier in this conversation (turn {} of {n}): {t}", h.turn + 1),
-            }
-        })
+        .cloned()
+        .chain(r.hits.iter().map(|h| excerpt_passage(h, r, n)))
         .collect()
+}
+
+fn excerpt_passage(h: &Excerpt, r: &Recall, n: u32) -> String {
+    let t = h.text.replace('\n', " ");
+    match (h.role, h.replaced_by, h.replaces) {
+        (Role::Doc, _, _) => format!("From the text above (sentence {} of {}): {t}", h.ord + 1, r.sentences),
+        (Role::Assistant, _, _) => format!("Your assistant answered earlier in this conversation (turn {} of {n}): {t}", h.turn + 1),
+        (Role::User, Some(by), _) => format!("You said earlier in this conversation (turn {} of {n}; updated at turn {}): {t}", h.turn + 1, by + 1),
+        (Role::User, None, Some(old)) => format!("You said later in this conversation (turn {} of {n}; latest, updates turn {}): {t}", h.turn + 1, old + 1),
+        (Role::User, None, None) => format!("You said earlier in this conversation (turn {} of {n}): {t}", h.turn + 1),
+    }
 }
 
 #[cfg(test)]
