@@ -34,6 +34,14 @@ pub struct Manifest {
     /// to the machine it runs on
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ctx_bytes_per_token: BTreeMap<String, u64>,
+    /// the part of `ctx_bytes_per_token` that every GPU allocates for itself (attention work buffers that grow with the
+    /// context; llama.cpp's layer split gives each GPU its own). On N GPUs it is counted N times (terrabeam 0.7)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ctx_bytes_per_token_per_gpu: Option<u64>,
+    /// RoPE stretch past the native window, applied only when the context asked for is longer than `stretch.native`
+    /// (terrabeam 0.7), e.g. {"method": "yarn", "factor": 3, "native": 1048576} takes a 1M model to 3M
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stretch: Option<Stretch>,
     /// llama-server defaults for requests that do not set them (Ling: T 1.0 / top_p .95 / top_k 20; greedy loops when thinking)
     #[serde(default)]
     pub sampling: BTreeMap<String, f64>,
@@ -161,6 +169,47 @@ pub struct EngineSpec {
     /// extra server arguments for this engine
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
+}
+
+/// A context stretch (`stretch` in tablinum.json): position scaling the model was not trained with, used only past its native
+/// window, so shorter contexts run exactly as trained.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct Stretch {
+    /// "yarn" (the one method llama.cpp, vLLM and SGLang all take)
+    #[serde(default = "yarn")]
+    pub method: String,
+    /// how many times the native window, e.g. 3
+    pub factor: f64,
+    /// the window the model was trained for (YaRN's original context)
+    pub native: u32,
+}
+
+fn yarn() -> String {
+    "yarn".into()
+}
+
+impl Stretch {
+    /// the longest context the stretch reaches
+    pub fn reach(&self) -> u32 {
+        (self.native as f64 * self.factor).min(u32::MAX as f64) as u32
+    }
+}
+
+impl Manifest {
+    /// the longest context terrabeam may run: `max_context` (default `context`), or further when a stretch reaches further
+    pub fn longest(&self) -> u32 {
+        let m = self.max_context.unwrap_or(self.context);
+        self.stretch.as_ref().map(|s| s.reach().max(m)).unwrap_or(m)
+    }
+    /// the longest context without a stretch: fitting picks no more than this unless a longer one is asked for
+    pub fn unstretched(&self) -> u32 {
+        let m = self.max_context.unwrap_or(self.context);
+        self.stretch.as_ref().map(|s| s.native.min(m)).unwrap_or(m)
+    }
+    /// the stretch to apply at `ctx` tokens (None at or below the native window)
+    pub fn stretch_at(&self, ctx: u64) -> Option<&Stretch> {
+        self.stretch.as_ref().filter(|s| ctx > s.native as u64)
+    }
 }
 
 /// `harness.ledger` in tablinum.json, e.g. {"mode": "auto", "k": 6, "k_doc": 12, "hops": 2}.

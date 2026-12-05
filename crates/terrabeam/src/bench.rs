@@ -163,7 +163,7 @@ pub async fn bench(a: BenchArgs) -> Result<()> {
         let mut child = cmd.spawn()?;
         let base = format!("http://127.0.0.1:{port}");
         let t0 = Instant::now();
-        let limit = if e.is_python() { 3 * 3600 } else { 1800 };
+        let limit = if e.is_hf() { 3 * 3600 } else { 1800 };
         let ready = loop {
             if let Some(st) = child.try_wait()? {
                 eprintln!("terrabeam bench: {name} exited ({st}) while loading; see {}", log.display());

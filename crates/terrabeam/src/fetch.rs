@@ -28,6 +28,12 @@ pub fn hf_url(repo: &str, dataset: bool, revision: &str, path: &str) -> String {
     format!("https://huggingface.co/{kind}{repo}/resolve/{revision}/{path}")
 }
 
+/// GET a JSON document (with the HF token for huggingface.co URLs, so private and gated repos work).
+pub async fn get_json(c: &reqwest::Client, url: &str) -> Result<serde_json::Value> {
+    let r = auth(c.get(url), url).send().await?.error_for_status().with_context(|| format!("get {url}"))?;
+    Ok(r.json().await?)
+}
+
 #[derive(Debug, Clone)]
 pub struct RemoteFile {
     pub path: String,

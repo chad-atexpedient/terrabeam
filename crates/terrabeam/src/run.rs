@@ -505,9 +505,15 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
     let ctx_arg = a.ctx.as_deref().map(parse_ctx).transpose().map_err(|e| anyhow::anyhow!(e))?;
     let want_ctx = match ctx_arg {
         Some(CtxArg::Tokens(n)) => Some(n),
-        Some(CtxArg::Max) => Some(m.max_context.unwrap_or(m.context)),
+        Some(CtxArg::Max) => Some(m.longest()),
         None => None,
     };
+    // past what a Tablinum manifest declares: run as asked (as 0.6 did), with a warning; a model without one has only a
+    // placeholder window, so nothing is said
+    if let Some(n) = want_ctx.filter(|n| *n > m.longest() && (m.max_context.is_some() || m.stretch.is_some())) {
+        eprintln!("terrabeam: warning: --ctx {n} is past the {} tokens {} supports{}; running as asked", m.longest(), m.name,
+            if m.stretch.is_none() { " (its manifest declares no stretch)" } else { " with its stretch" });
+    }
     let given = |names: &[&str]| a.extra.iter().any(|x| names.contains(&x.as_str()) || names.iter().any(|n| x.starts_with(&format!("{n}="))));
     // a cache type after `--` wins over --kv
     let extra_kv = a.extra.iter().enumerate().find_map(|(i, x)| match x.as_str() {
@@ -539,7 +545,7 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
     let env = engine::Env::detect(&home);
     let ctx_hf = want_ctx.map(|x| x as u64).unwrap_or((m.context as u64).min(131_072));
     let weights_of = |e: engine::Engine| -> String {
-        if e.is_python() { engine::hf_spec(&m, e, a.hf_repo.as_deref()).map(|s| s.repo).unwrap_or_default() } else { q.file.clone() }
+        if e.is_hf() { engine::hf_spec(&m, e, a.hf_repo.as_deref()).map(|s| s.repo).unwrap_or_default() } else { q.file.clone() }
     };
     let keys: Vec<(engine::Engine, String)> = engine::ALL.iter().map(|e| (*e, engine::machine_key(&m.name, &weights_of(*e), &h))).collect();
     let measured = engine::measured_for(&home, &keys);
@@ -547,7 +553,7 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
     let mut cands = engine::rank(&h, &env, &m, ctx_hf, gguf_gpu, a.hf_repo.as_deref(), &measured);
     if ad.is_some() || a.llama_server.is_some() {
         // adapters and a given llama-server binary are llama.cpp features
-        for c in cands.iter_mut().filter(|c| c.engine.is_python()) {
+        for c in cands.iter_mut().filter(|c| c.engine.is_hf()) {
             c.ok = false;
             c.why = if ad.is_some() { "adapters run on llama.cpp".into() } else { "--llama-server given".into() };
         }
@@ -607,7 +613,8 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
             a.lib.memory);
         let (tool, keep) = harness_choice(&a.harness, adapter_harness.as_ref().or(m.harness.as_ref()), true);
         println!("harness:  {}", proxy::harness_id((!a.lib.no_engram).then_some(format), k, if tool && !a.lib.no_engram { "library" } else { "none" }, keep));
-        println!("context:  {} tokens{}", ctx, kv.as_deref().map(|k| format!(", {k} KV cache")).unwrap_or_default());
+        println!("context:  {} tokens{}{}", ctx, kv.as_deref().map(|k| format!(", {k} KV cache")).unwrap_or_default(),
+            m.stretch_at(if chosen.is_hf() { ctx_hf } else { ctx as u64 }).map(|s| format!(", {} x{} past the native {}", s.method, s.factor, s.native)).unwrap_or_default());
         if let Some(ot) = host_ot(&m.host_tensors) {
             println!("host RAM: -ot {ot} ({:.1} GB of {} in system RAM on a GPU machine)", q.host_bytes as f64 / 1e9, q.name);
         }
@@ -632,12 +639,35 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
     let iport = free_port()?;
     let logf = home.join("logs");
     std::fs::create_dir_all(&logf)?;
-    let (mut child, label, server_log) = if chosen.is_python() {
+    let (mut child, label, server_log) = if chosen == engine::Engine::XeServe {
+        let es = engine::hf_spec(&m, chosen, a.hf_repo.as_deref()).context("no XeBit weights for xe-serve")?;
+        let x = env.xe.as_ref().context("xe-serve not installed")?;
+        let tp = cands.iter().find(|x| x.engine == chosen).map(|x| x.tp).unwrap_or(1);
+        let dir = fetch_hf_snapshot(&c, &home, &es.repo, es.revision.as_deref().unwrap_or("main")).await?;
+        let (prog, args) = engine::xe_server(x, &dir, &es, &m.name, iport, ctx_hf, tp, &a.extra);
+        let lp = logf.join("xe-serve.log");
+        let log = std::fs::File::create(&lp)?;
+        let mut cmd = tokio::process::Command::new(&prog);
+        cmd.args(&args).stdout(log.try_clone()?).stderr(log).kill_on_drop(true);
+        engine::own_group(&mut cmd);
+        let child = cmd.spawn().with_context(|| format!("start xe-serve with {}", prog.display()))?;
+        eprintln!("terrabeam: starting xe-serve {} ({}, tensor parallel {tp}, {ctx_hf} tokens), log {}", x.version, es.repo, lp.display());
+        (child, format!("{} ({} on xe-serve)", m.name, es.repo), lp)
+    } else if chosen.is_python() {
         let es = engine::hf_spec(&m, chosen, a.hf_repo.as_deref()).context("no Hugging Face weights for this engine")?;
         let inst = env.installed.iter().find(|i| i.engine == chosen).context("engine not installed")?;
         let tp = cands.iter().find(|x| x.engine == chosen).map(|x| x.tp).unwrap_or(1);
         let names: Vec<String> = h.gpus.iter().map(|g| g.0.clone()).collect();
-        let (prog, args) = engine::python_server(chosen, &inst.python, &es, &m.name, iport, ctx_hf, tp, kv_user.as_deref(), &names, &a.extra);
+        // past the native window: the model's own RoPE entry with the manifest's stretch, read from its config.json
+        let stretch = match m.stretch_at(ctx_hf) {
+            Some(s) => {
+                let cfg = hf_config(&c, &es.repo, es.revision.as_deref().unwrap_or("main")).await
+                    .with_context(|| format!("{ctx_hf} tokens need the {} stretch, which needs {}'s config.json", s.method, es.repo))?;
+                Some(engine::stretch_overrides(&cfg, s))
+            }
+            None => None,
+        };
+        let (prog, args) = engine::python_server(chosen, &inst.python, &es, &m.name, iport, ctx_hf, tp, kv_user.as_deref(), &names, stretch.as_ref(), &a.extra);
         let lp = logf.join(format!("{}.log", chosen.name()));
         let log = std::fs::File::create(&lp)?;
         let mut cmd = tokio::process::Command::new(&prog);
@@ -645,7 +675,8 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
         cmd.args(&args).stdout(log.try_clone()?).stderr(log).kill_on_drop(true);
         engine::own_group(&mut cmd);
         let child = cmd.spawn().with_context(|| format!("start {} with {}", chosen.name(), prog.display()))?;
-        eprintln!("terrabeam: starting {} {} ({}, tensor parallel {tp}, {ctx_hf} tokens), log {}", chosen.name(), inst.version, es.repo, lp.display());
+        eprintln!("terrabeam: starting {} {} ({}, tensor parallel {tp}, {ctx_hf} tokens{}), log {}", chosen.name(), inst.version, es.repo,
+            m.stretch_at(ctx_hf).map(|s| format!(", {} x{} past {}", s.method, s.factor, s.native)).unwrap_or_default(), lp.display());
         (child, format!("{} ({} on {})", m.name, es.repo, chosen.name()), lp)
     } else {
         // the Vulkan build on a machine whose native build is another one
@@ -706,6 +737,9 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
             }
         }
         args.extend(long_ctx_args(ctx, h.ram_mib, &a.extra));
+        if let Some(s) = m.stretch_at(ctx as u64).filter(|_| !given(&["--rope-scaling"])) {
+            args.extend(llama_stretch_args(s));
+        }
         args.extend(a.extra.iter().cloned());
         let log = std::fs::File::create(logf.join("llama-server.log"))?;
         let bindir = server.parent().unwrap_or(Path::new(".")).to_path_buf();
@@ -726,7 +760,7 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
     let upstream = format!("http://127.0.0.1:{iport}");
     let t0 = Instant::now();
     // a Python engine downloads its weights on the first run: allow longer
-    let limit = if chosen.is_python() { 3 * 3600 } else { 1800 };
+    let limit = if chosen.is_hf() { 3 * 3600 } else { 1800 };
     loop {
         if let Some(st) = child.try_wait()? {
             bail!("{} exited ({st}) while loading; see {}", chosen.name(), server_log.display());
@@ -743,9 +777,12 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
     let spec = adapter_harness.as_ref().or(m.harness.as_ref());
     let hh = with_spec(&a.harness, spec);
     let ledger = load_ledger(&c, &home, &hh, &mem).await?;
-    let px = Arc::new(build_px(upstream, lib, format, k, label, mem, &hh, spec, true, ledger)?);
-    let res = serve_px(px, &a.host, a.port, Some(&mut child)).await;
-    if chosen.is_python() {
+    let mut px = build_px(upstream, lib, format, k, label, mem, &hh, spec, true, ledger)?;
+    if chosen.is_hf() {
+        px.served = Some(m.name.clone());
+    }
+    let res = serve_px(Arc::new(px), &a.host, a.port, Some(&mut child)).await;
+    if chosen.is_hf() {
         engine::stop_group(&mut child).await;
     }
     child.kill().await.ok(); // also on SIGTERM: a stopped runner must not leave its llama-server behind
@@ -761,6 +798,51 @@ pub fn print_engine_env(env: &engine::Env) {
         if env.vulkan { "yes" } else { "no" },
         if env.sm.is_empty() { String::new() } else { format!("; compute capability {}", env.sm.iter().map(|s| format!("{}.{}", s.0, s.1)).collect::<Vec<_>>().join(", ")) }
     );
+    if !env.arc.is_empty() || env.xe.is_some() {
+        println!(
+            "Intel Arc: {}; xe-serve: {}",
+            if env.arc.is_empty() { "no Xe2 GPU".to_string() } else {
+                env.arc.iter().map(|g| format!("{}{}", g.name, g.vram_gib.map(|v| format!(" {v:.1} GiB")).unwrap_or_default())).collect::<Vec<_>>().join(", ")
+            },
+            env.xe.as_ref().map(|x| format!("{} ({})", x.version, x.bin.display())).unwrap_or_else(|| "not built (terrabeam engines install xe-serve)".into())
+        );
+    }
+}
+
+/// llama-server options for a stretch (YaRN: `--rope-scaling yarn --rope-scale F --yarn-orig-ctx N`).
+fn llama_stretch_args(s: &crate::manifest::Stretch) -> Vec<String> {
+    vec!["--rope-scaling".into(), s.method.clone(), "--rope-scale".into(), s.factor.to_string(), "--yarn-orig-ctx".into(), s.native.to_string()]
+}
+
+/// A Hugging Face model's config.json (a local folder works too: vLLM and SGLang take one as the model).
+async fn hf_config(c: &reqwest::Client, repo: &str, revision: &str) -> Result<serde_json::Value> {
+    let local = Path::new(repo).join("config.json");
+    if local.is_file() {
+        return Ok(serde_json::from_str(&std::fs::read_to_string(&local)?)?);
+    }
+    let url = fetch::hf_url(repo, false, revision, "config.json");
+    fetch::get_json(c, &url).await
+}
+
+/// Every file of a Hugging Face model repo in `<home>/hf/<owner>--<name>` (resumed: files already there at the right size are
+/// kept). xe-serve loads a checkpoint folder, not a repo id. A local folder is used as it is.
+async fn fetch_hf_snapshot(c: &reqwest::Client, home: &Path, repo: &str, revision: &str) -> Result<PathBuf> {
+    if Path::new(repo).is_dir() {
+        return Ok(PathBuf::from(repo));
+    }
+    let dir = home.join("hf").join(repo.replace('/', "--"));
+    let files = fetch::hf_tree(c, repo, false, revision, "").await?;
+    anyhow::ensure!(!files.is_empty(), "{repo} has no files");
+    let total: u64 = files.iter().map(|f| f.size).sum();
+    eprintln!("terrabeam: {repo}: {} files, {:.1} GB -> {}", files.len(), total as f64 / 1e9, dir.display());
+    for f in &files {
+        let dest = dir.join(&f.path);
+        if dest.metadata().map(|m| m.len() == f.size).unwrap_or(false) {
+            continue;
+        }
+        fetch::download(c, &fetch::hf_url(repo, false, revision, &f.path), &dest, Some(f.size), None).await?;
+    }
+    Ok(dir)
 }
 
 /// `-ot` value that keeps the manifest's host tensors in system RAM ("pat1=CPU,pat2=CPU"); None when there are none.
@@ -885,7 +967,7 @@ fn generic_manifest(name: &str, quants: Vec<Quant>) -> Manifest {
     Manifest {
         schema: 1, name: name.to_string(), stage: None, mission: None,
         llama_cpp: DEFAULT_LLAMA_TAG.into(), llama_repo: None, quants, mtp: None, context: 32768, max_context: None,
-        ctx_bytes_per_token: Default::default(),
+        ctx_bytes_per_token: Default::default(), ctx_bytes_per_token_per_gpu: None, stretch: None,
         sampling: Default::default(), // llama-server uses the model's own recommended sampling from the GGUF when present
         loop_cfg: None,
         formats: Default::default(),
@@ -972,12 +1054,20 @@ fn budget_mib(h: &hw::Hw) -> (u64, String) {
 /// still fits, else q8_0. `want` Some(n) = n tokens with the best quant and cache type that fit; when nothing does, n is kept
 /// and llama.cpp keeps part of the model in RAM. `fixed` = the user's quant, `kv_user` = the user's cache type.
 pub fn plan_fit<'a>(m: &'a Manifest, h: &hw::Hw, want: Option<u32>, fixed: Option<&'a Quant>, kv_user: Option<&str>) -> Fit<'a> {
-    let maxc = m.max_context.unwrap_or(m.context);
+    // fitting freely stays inside the native window; a longer context asked for may use the manifest's stretch
+    let maxc = match want {
+        Some(n) if n > m.unstretched() => m.longest(),
+        _ => m.unstretched(),
+    };
     let base = |ctx: u32, note: Option<String>| Fit {
         quant: fixed.unwrap_or_else(|| pick_quant(m, h)), ctx, kv: kv_user.map(String::from), note,
     };
     let (budget, what) = budget_mib(h);
-    let per = |kv: &str| m.ctx_bytes_per_token.get(kv).or_else(|| m.ctx_bytes_per_token.get("q8_0")).copied();
+    // per token of context: the KV cache etc. (split across the GPUs) plus, on every GPU after the first, its own copy of the
+    // per-GPU work buffers
+    let extra_gpus = h.gpus.len().saturating_sub(1) as u64;
+    let per_gpu = m.ctx_bytes_per_token_per_gpu.unwrap_or(0);
+    let per = |kv: &str| m.ctx_bytes_per_token.get(kv).or_else(|| m.ctx_bytes_per_token.get("q8_0")).map(|p| p + extra_gpus * per_gpu);
     if m.ctx_bytes_per_token.get("f16").is_none() || budget == 0 {
         return base(want.unwrap_or(m.context), None);
     }
@@ -1031,8 +1121,12 @@ pub fn plan_fit<'a>(m: &'a Manifest, h: &hw::Hw, want: Option<u32>, fixed: Optio
             if q.host_bytes > 0 && !h.gpus.is_empty() {
                 note.push_str(&format!(" + {:.1} GB in system RAM ({})", q.host_bytes as f64 / 1e9, m.host_tensors.join(", ")));
             }
-            if want.is_none() && ctx < maxc {
-                note.push_str(&format!("; the model supports {maxc}"));
+            if let Some(s) = m.stretch_at(ctx as u64) {
+                note.push_str(&format!("; {} x{} past the native {} tokens", s.method, s.factor, s.native));
+            }
+            if want.is_none() && ctx < m.longest() {
+                note.push_str(&format!("; the model supports {}{}", m.longest(),
+                    m.stretch.as_ref().map(|s| format!(" ({} x{} past {})", s.method, s.factor, s.native)).unwrap_or_default()));
             }
             note.push_str(&format!("; {how}"));
             Fit { quant: q, ctx, kv: (kv != "f16" || kv_user.is_some()).then_some(kv), note: Some(note) }
@@ -1451,6 +1545,36 @@ mod fit_tests {
         let cpu = hw::Hw { os: "linux", arch: "x86_64", accel: hw::Accel::Cpu, gpus: vec![], ram_mib: 256 * 1024, gpu_free_mib: vec![], ram_avail_mib: 0 };
         let f = plan_fit(&m, &cpu, Some(262_144), m.quant("Q8_0"), None);
         assert!(f.note.unwrap_or_default().contains("Q8_0") && !matches!(f.kv.as_deref(), Some("q4_0")));
+    }
+
+    #[test]
+    fn stretch_only_past_the_native_window() {
+        let mut m = qwen4();
+        m.context = 1_048_576;
+        m.max_context = Some(1_048_576);
+        m.ctx_bytes_per_token = [("f16".to_string(), 30720u64), ("q8_0".to_string(), 21504u64)].into_iter().collect();
+        m.stretch = Some(crate::manifest::Stretch { method: "yarn".into(), factor: 3.0, native: 1_048_576 });
+        assert_eq!((m.longest(), m.unstretched()), (3_145_728, 1_048_576));
+        assert!(m.stretch_at(1_048_576).is_none() && m.stretch_at(1_048_577).is_some());
+        let l40s = |n: usize| hw::Hw { os: "linux", arch: "x86_64", accel: hw::Accel::Cuda { cuda: (13, 0) }, gpus: vec![("NVIDIA L40S".into(), 46068); n],
+            ram_mib: 1024 * 1024, gpu_free_mib: vec![45000; n], ram_avail_mib: 0 };
+        // fitting freely on 4 x L40S stops at the native 1M even though more would fit
+        let (_, ctx, _) = fit(&m, &l40s(4), None);
+        assert_eq!(ctx, 1_048_576);
+        // 3M asked for: Q8_0 + an f16 cache fit 4 x L40S (~137 of ~175 GB), and the note names the stretch
+        let f = plan_fit(&m, &l40s(4), Some(3_145_728), None, None);
+        assert_eq!((f.quant.name.as_str(), f.ctx, f.kv.as_deref()), ("Q8_0", 3_145_728, None));
+        assert!(f.note.unwrap().contains("yarn x3 past the native 1048576"));
+        // the per-GPU work buffers count once per GPU: with 4.4 KB/token of them f16 no longer fits, the q8_0 cache does
+        m.ctx_bytes_per_token_per_gpu = Some(4400);
+        let f = plan_fit(&m, &l40s(4), Some(3_145_728), None, None);
+        assert_eq!((f.ctx, f.kv.as_deref()), (3_145_728, Some("q8_0")));
+        // on one GPU they count once: nothing changes there
+        let one = plan_fit(&m, &l40s(1), Some(262_144), None, None);
+        assert_eq!(one.ctx, 262_144);
+        // without a stretch the manifest's max_context is the limit, as before
+        m.stretch = None;
+        assert_eq!(m.longest(), 1_048_576);
     }
 
     #[test]

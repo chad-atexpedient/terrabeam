@@ -35,6 +35,9 @@ pub struct Px {
     pub format: inject::Format,
     pub k: usize,
     pub model: String,
+    /// the name the engine serves the model under, when terrabeam started an engine that refuses any other (vLLM, SGLang,
+    /// xe-serve): each request's `model` is set to it, since terrabeam runs one model (llama-server takes any name)
+    pub served: Option<String>,
     pub mem: Arc<memory::Memory>,
     pub mem_k: usize,
     /// put trimmed reasoning and hidden tool steps back into earlier assistant turns
@@ -122,7 +125,7 @@ fn sticky_key(scope: &str, text: &str) -> u64 {
 impl Px {
     pub fn new(upstream: String, eg: Option<Arc<engram::Engram>>, tables: Vec<String>, format: inject::Format, k: usize, model: String, mem: Arc<memory::Memory>) -> Px {
         Px {
-            upstream, http: http_client(), eg, tables, format, k, model, mem, mem_k: 3, history: None, recorder: None,
+            upstream, http: http_client(), eg, tables, format, k, model, served: None, mem, mem_k: 3, history: None, recorder: None,
             library_tool: false, toolset: Default::default(), max_steps: 6, harness: String::new(), cache: Mutex::new((HashMap::new(), VecDeque::new())),
             max_body: 256 << 20, tools: vec![], ledger: None, sticky: Mutex::new(VecDeque::new()),
         }
@@ -306,6 +309,7 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
     let mflag = v.as_object_mut().and_then(|o| o.remove("memory"));
     let tflag = v.as_object_mut().and_then(|o| o.remove("library_tool"));
     let lflag = v.as_object_mut().and_then(|o| o.remove("ledger"));
+    set_served(&px, &mut v);
     let eh = hdr(&headers, "x-engram").unwrap_or("").to_ascii_lowercase();
     let mh = hdr(&headers, "x-memory").unwrap_or("").to_ascii_lowercase();
     let th = hdr(&headers, "x-library-tool").unwrap_or("").to_ascii_lowercase();
@@ -466,10 +470,26 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
     send(&px, &headers, serde_json::to_vec(&v).unwrap_or(body.to_vec()), extra, needs_fin.then_some(fin)).await
 }
 
+/// Each request's `model` becomes the served name (see [`Px::served`]).
+fn set_served(px: &Px, v: &mut Value) {
+    if let (Some(name), Some(o)) = (&px.served, v.as_object_mut()) {
+        if o.contains_key("model") {
+            o.insert("model".into(), Value::String(name.clone()));
+        }
+    }
+}
+
 async fn forward(State(px): State<Arc<Px>>, req: Request) -> Response {
     let path = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or("/".into());
     let (method, headers) = (req.method().clone(), req.headers().clone());
-    let body = axum::body::to_bytes(req.into_body(), px.max_body).await.unwrap_or_default();
+    let mut body = axum::body::to_bytes(req.into_body(), px.max_body).await.unwrap_or_default();
+    // /v1/completions, /v1/embeddings, ...: the served name too
+    if px.served.is_some() && method == axum::http::Method::POST {
+        if let Ok(mut v) = serde_json::from_slice::<Value>(&body) {
+            set_served(&px, &mut v);
+            body = serde_json::to_vec(&v).unwrap_or_default().into();
+        }
+    }
     match px.http.request(method, format!("{}{path}", px.upstream)).headers(clean(&headers)).body(body.to_vec()).send().await {
         Ok(r) => relay(r, vec![], None),
         Err(e) => (StatusCode::BAD_GATEWAY, format!("upstream: {e}")).into_response(),
