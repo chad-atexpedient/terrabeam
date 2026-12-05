@@ -642,7 +642,8 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
         let log = std::fs::File::create(&lp)?;
         let mut cmd = tokio::process::Command::new(&prog);
         // its own process group: vLLM / SGLang run worker processes and signal their whole group on shutdown
-        cmd.args(&args).stdout(log.try_clone()?).stderr(log).kill_on_drop(true).process_group(0);
+        cmd.args(&args).stdout(log.try_clone()?).stderr(log).kill_on_drop(true);
+        engine::own_group(&mut cmd);
         let child = cmd.spawn().with_context(|| format!("start {} with {}", chosen.name(), prog.display()))?;
         eprintln!("terrabeam: starting {} {} ({}, tensor parallel {tp}, {ctx_hf} tokens), log {}", chosen.name(), inst.version, es.repo, lp.display());
         (child, format!("{} ({} on {})", m.name, es.repo, chosen.name()), lp)
@@ -745,26 +746,10 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
     let px = Arc::new(build_px(upstream, lib, format, k, label, mem, &hh, spec, true, ledger)?);
     let res = serve_px(px, &a.host, a.port, Some(&mut child)).await;
     if chosen.is_python() {
-        stop_group(&mut child).await;
+        engine::stop_group(&mut child).await;
     }
     child.kill().await.ok(); // also on SIGTERM: a stopped runner must not leave its llama-server behind
     res
-}
-
-/// Stop a server started in its own process group and every worker it spawned: SIGTERM to the group, SIGKILL after 20 s.
-async fn stop_group(child: &mut tokio::process::Child) {
-    let Some(pid) = child.id() else { return };
-    let sig = |s: &str| {
-        let _ = std::process::Command::new("kill").args([s, "--", &format!("-{pid}")]).stderr(std::process::Stdio::null()).status();
-    };
-    sig("-TERM");
-    for _ in 0..40 {
-        if child.try_wait().ok().flatten().is_some() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-    sig("-KILL");
 }
 
 /// Installed Python engines, the Vulkan loader and the GPUs' compute capability, for `terrabeam engines`.

@@ -67,6 +67,40 @@ impl Engine {
     }
 }
 
+/// Start `cmd` in its own process group (Unix), so it and every worker it spawns can be stopped together ([`stop_group`]).
+pub fn own_group(cmd: &mut tokio::process::Command) {
+    #[cfg(unix)]
+    cmd.process_group(0);
+    #[cfg(not(unix))]
+    let _ = cmd;
+}
+
+/// Stop a child started with [`own_group`] and everything under it: SIGTERM to its process group, SIGKILL after 20 s (Unix);
+/// `taskkill /T` on its process tree (Windows). A plain kill of the parent would leave its server running and holding the GPU.
+pub async fn stop_group(child: &mut tokio::process::Child) {
+    if let Some(pid) = child.id() {
+        #[cfg(unix)]
+        {
+            let sig = |s: &str| {
+                let _ = Command::new("kill").args([s, "--", &format!("-{pid}")]).stderr(std::process::Stdio::null()).status();
+            };
+            sig("-TERM");
+            for _ in 0..40 {
+                if child.try_wait().ok().flatten().is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+            sig("-KILL");
+        }
+        #[cfg(windows)]
+        {
+            let _ = Command::new("taskkill").args(["/T", "/F", "/PID", &pid.to_string()]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+        }
+    }
+    child.kill().await.ok();
+}
+
 /// `--engine` values: auto or one engine.
 pub fn check_engine(s: &str) -> Result<String, String> {
     if s.eq_ignore_ascii_case("auto") || Engine::parse(s).is_some() {

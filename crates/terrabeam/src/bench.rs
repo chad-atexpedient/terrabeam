@@ -153,14 +153,14 @@ pub async fn bench(a: BenchArgs) -> Result<()> {
         std::fs::create_dir_all(home.join("logs"))?;
         let f = std::fs::File::create(&log)?;
         eprintln!("terrabeam bench: {name}: starting (log {})", log.display());
-        let mut child = tokio::process::Command::new(&exe)
-            .args(["run", &a.model, "--engine", &name, "--port", &port.to_string(), "--no-engram", "--memory", "off", "--ledger", "off"])
+        let mut cmd = tokio::process::Command::new(&exe);
+        cmd.args(["run", &a.model, "--engine", &name, "--port", &port.to_string(), "--no-engram", "--memory", "off", "--ledger", "off"])
             .args(&pass)
             .stdout(f.try_clone()?)
             .stderr(f)
-            .kill_on_drop(true)
-            .process_group(0)
-            .spawn()?;
+            .kill_on_drop(true);
+        engine::own_group(&mut cmd);
+        let mut child = cmd.spawn()?;
         let base = format!("http://127.0.0.1:{port}");
         let t0 = Instant::now();
         let limit = if e.is_python() { 3 * 3600 } else { 1800 };
@@ -237,21 +237,10 @@ pub async fn bench(a: BenchArgs) -> Result<()> {
     Ok(())
 }
 
-/// Stop a `terrabeam run` under test and everything it started: SIGTERM to its process group (terrabeam stops its engine on
-/// SIGTERM; a SIGKILL would leave the engine running and holding the GPU), SIGKILL after 20 s.
+/// Stop a `terrabeam run` under test and everything it started (terrabeam stops its engine on SIGTERM), then give the GPU a
+/// moment to free its memory.
 async fn stop(child: &mut tokio::process::Child) {
-    if let Some(pid) = child.id() {
-        let _ = std::process::Command::new("kill").args(["-TERM", "--", &format!("-{pid}")]).stderr(std::process::Stdio::null()).status();
-        for _ in 0..40 {
-            if child.try_wait().ok().flatten().is_some() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-        let _ = std::process::Command::new("kill").args(["-KILL", "--", &format!("-{pid}")]).stderr(std::process::Stdio::null()).status();
-    }
-    child.kill().await.ok();
-    // the engine's own server shuts down after its parent; give the GPU a moment to free its memory
+    engine::stop_group(child).await;
     tokio::time::sleep(Duration::from_secs(3)).await;
 }
 
