@@ -52,7 +52,10 @@ When fitting, it tries each candidate:
    the native 128K.
 2. **The cache type.** With `--kv`, only that type. Otherwise the manifest's `kv_auto` list, best first; default `f16`, `q8_0`.
    TurboQuant entries count only on an NVIDIA machine; elsewhere the list falls back to `f16`, `q8_0`.
-3. **The place.** VRAM first. RAM (`kv_host`) only on a GPU that does not share system memory.
+3. **The place.** VRAM first. RAM (`kv_host`) only on an NVIDIA GPU that does not share system memory: only the CUDA
+   backend reads host memory in place (on other GPUs the fork keeps the cache in VRAM and logs a warning).
+
+The vision projector (`mmproj`) counts against VRAM when it will load; `--no-vision` plans without it.
 
 It keeps the longest context, in 64K steps, within the native window unless you ask for a longer one (a stretch). On a tie
 it takes the better quant, then the better cache type, then VRAM. Without `--ctx`, a fit under 16,384 tokens is not used.
@@ -69,7 +72,15 @@ Startup prints one fit line. Read it first when the context is not what you aske
 terrabeam: fitted to <n> GB free VRAM: <quant> with <tokens> tokens of context, <kv> KV cache (~<n> GB)
 terrabeam: fitted to <n> GB free VRAM: <quant> with <tokens> tokens of context, <kv> KV cache in system RAM (~<n> GB RAM, ~<n> GB on the GPU)
 terrabeam: <n> tokens of context do not fit <what> next to <quant>; llama.cpp will keep part of the model in RAM (slower); change with --ctx 2M|3M|max, --quant <name>, --kv f16|q8_0|q4_0|tbq4_0|tbq2_0|tbqg1_0:tbq1_0 (add --save to keep them)
+terrabeam: <n> tokens of context are past what terrabeam plans for in <what> next to <quant> (it keeps ~1 GB spare); starting with the <kv> cache in system RAM anyway; if llama-server runs out of GPU memory, lower --ctx; change with ...
 ```
+
+When nothing fits, terrabeam still starts the context you asked for, with the smallest quant above the Lite-Beam rungs and
+the last (smallest) cache in the manifest's `kv_auto` list (`q8_0` without a list). With `kv_host` on an NVIDIA GPU the cache
+goes to system RAM, and the second line above is printed: only ~200 bytes per token stay on the GPU, so the shortfall is
+often just terrabeam's margin (5% of the VRAM plus 1 GB). Moon-Beam 3 `IQ1_S` at `--ctx 10M --no-vision` on a 12 GB RTX A2000
+is such a case: it loads with 10,994 MiB of VRAM in use. A model whose manifest lists `host_tensors` is started with `-ot`,
+and then llama.cpp does not move layers by itself: it loads, or fails with an out-of-memory error in the log.
 
 `--save` keeps the `--ctx`, `--quant` and `--kv` you gave for that model. `terrabeam run <model> --save` with none of them
 forgets the saved settings.

@@ -551,7 +551,15 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
         (None, v) => v,
     };
     let kv_user = extra_kv.clone().or(a.kv.clone());
-    let fit = plan_fit(&m, &h, want_ctx, fixed, kv_user.as_deref());
+    // the vision projector takes GPU memory only when it is loaded: --no-vision (or --no-mmproj) plans without it
+    let unseeing;
+    let planned = if m.mmproj.is_some() && (a.no_vision || given(&["--no-mmproj"])) {
+        unseeing = Manifest { mmproj: None, ..m.clone() };
+        &unseeing
+    } else {
+        &m
+    };
+    let fit = plan_fit(planned, &h, want_ctx, fixed, kv_user.as_deref());
     let (q, ctx, kv, kv_in_ram) = (fit.quant.clone(), fit.ctx, fit.kv, fit.host);
     if let Some(n) = &fit.note {
         eprintln!("terrabeam: {n}");
@@ -1344,7 +1352,8 @@ pub fn plan_fit<'a>(m: &'a Manifest, h: &hw::Hw, want: Option<u32>, fixed: Optio
     let used = |q: &Quant, ctx: u32, kv: &str| (mib(dev(q)) + mib(per(kv).unwrap_or(0) * ctx as u64)) as f64 / 1024.0;
     // with the manifest's kv_host the cache may live in system RAM instead: the GPU keeps kv_host.gpu_bytes_per_token of each
     // token next to the model, RAM the cache (ctx_bytes_per_token) next to the model's host tensors
-    let kv_host = m.kv_host.as_ref().filter(|_| !h.gpus.is_empty() && !h.unified());
+    // (only CUDA reads host memory in place: on other GPUs the fork keeps the cache in VRAM)
+    let kv_host = m.kv_host.as_ref().filter(|_| cuda && !h.gpus.is_empty() && !h.unified());
     let ram_budget = {
         let avail = if h.ram_avail_mib > 0 { h.ram_avail_mib } else { h.ram_mib };
         (avail * 80 / 100).saturating_sub(2048)
@@ -1421,11 +1430,21 @@ pub fn plan_fit<'a>(m: &'a Manifest, h: &hw::Hw, want: Option<u32>, fixed: Optio
                     f.quant = q;
                 }
             }
+            // the smallest cache the manifest lists (q8_0 without a list), in system RAM when the model allows it: the least
+            // of the context on the GPU leaves the most room for the model
             if f.kv.is_none() {
-                f.kv = Some("q8_0".into());
+                f.kv = Some(kvs.last().cloned().unwrap_or_else(|| "q8_0".into()));
             }
-            f.note = Some(format!("{n} tokens of context do not fit {what} next to {}; llama.cpp will keep part of the model in RAM \
-                                  (slower); {how}", f.quant.name));
+            f.host = kv_host.is_some();
+            f.note = Some(if f.host {
+                // with the cache in RAM only ~200 B/token stay on the GPU: terrabeam's margin (5% + 1 GB) may be all that is short
+                format!("{n} tokens of context are past what terrabeam plans for in {what} next to {} (it keeps ~1 GB spare); \
+                         starting with the {} cache in system RAM anyway; if llama-server runs out of GPU memory, lower --ctx; {how}",
+                    f.quant.name, f.kv.as_deref().unwrap_or("q8_0"))
+            } else {
+                format!("{n} tokens of context do not fit {what} next to {}; llama.cpp will keep part of the model in RAM (slower); {how}",
+                    f.quant.name)
+            });
             f
         }
     }
@@ -1891,6 +1910,27 @@ mod fit_tests {
         assert_eq!((f.kv.as_deref(), f.host), (Some("tbq2_0"), false));
         let f = plan_fit(&m, &spark, None, None, None);
         assert!(!f.host && f.ctx == 1_048_576, "{:?}", (f.ctx, f.host));
+    }
+
+    #[test]
+    fn mb3_plans_on_small_and_non_nvidia_gpus() {
+        let m = mb3(true);
+        // nothing fits (8 GB: the model alone is over the budget): the smallest listed cache, in RAM, not a q8_0 cache in VRAM
+        let f = plan_fit(&m, &gpu(8), Some(10_485_760), None, None);
+        assert_eq!((f.ctx, f.kv.as_deref(), f.host), (10_485_760, Some("tbq1_0"), true));
+        assert!(f.note.unwrap().contains("tbq1_0 cache in system RAM anyway"));
+        // a model without a cache list keeps the old fallback
+        let mut plain = mb3(false);
+        plain.kv_auto.clear();
+        assert_eq!(plan_fit(&plain, &gpu(8), Some(10_485_760), None, None).kv.as_deref(), Some("q8_0"));
+        // only CUDA reads host memory in place: a Vulkan GPU of the same size never plans the cache in RAM
+        let vk = hw::Hw { accel: hw::Accel::Vulkan, ..gpu(12) };
+        assert!(!plan_fit(&m, &vk, Some(1_048_576), None, None).host);
+        assert!(!plan_fit(&m, &vk, None, None, None).host);
+        // the vision projector counts against VRAM when the manifest has one (run plans without it under --no-vision)
+        let mut seeing = mb3(true);
+        seeing.mmproj = Some(crate::manifest::FileSpec { file: "mmproj.gguf".into(), bytes: 2_000_000_000, sha256: None });
+        assert!(plan_fit(&seeing, &gpu(10), None, None, None).ctx < plan_fit(&m, &gpu(10), None, None, None).ctx);
     }
 
     #[test]

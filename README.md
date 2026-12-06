@@ -182,7 +182,8 @@ cache side of this is **TurboTerraKV**: caches down to 1 bit per value, the cach
   Moon-Beam 3 (IQ1_S) on the Staircase benchmark at 1M tokens: `tbq4_0` 85% (91% with the ledger), sums 22 of 32, the same as
   `q4_0`; `tbq2_0` 81%, sums 13 of 32; `tbq1_0` copies the right numbers but adds them up wrong.
 - **Cache in RAM.** With `kv_host`, the GPU keeps about 200 bytes per token and the cache stays in system memory: Moon-Beam 3
-  holds 1M tokens of `tbq4_0` cache on a 12 GB RTX A2000 at 47 tokens/s, and 10M tokens of `tbq2_0` with 11.4 GB on the GPU.
+  holds 1M tokens of `tbq4_0` cache on a 12 GB RTX A2000 at 47 tokens/s, and 10M tokens of `tbq2_0` (`--ctx 10M --no-vision`)
+  with 10,994 MiB of its VRAM in use.
 - **Conversations on disk.** With `--kv-disk`, llama.cpp writes its cache to `<home>/kv` after each turn of more than
   `--kv-disk-min` tokens (8192), and terrabeam reads it back when the conversation returns after another one or after a
   restart. Moon-Beam 3, 77,700-token conversation, RTX A2000: first answer 110.8 s; back after another conversation 1.4 s
