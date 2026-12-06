@@ -7,7 +7,7 @@ conversation millions of tokens long without ever breaking the prompt cache, the
 knowledge library, and long-term notes. Everything sits behind an ordinary OpenAI-style endpoint, so it works with the
 apps you already use.
 
-**[Quick start](#quick-start)** · [Long-conversation memory](#long-conversation-memory) · [Any model, any app](#any-model-any-app) ·
+**[Quick start](#quick-start)** · [Long-conversation memory](#long-conversation-memory) · [Any model, any app](#any-model-any-app) · [Every machine](#every-machine) ·
 [Staircase benchmark](bench/staircase) · [Site](https://chadstthomas-svg.github.io/terrabeam/) ·
 [Results](https://huggingface.co/spaces/tablinum/memory-belongs-to-the-harness)
 
@@ -28,8 +28,11 @@ apps you already use.
 # Linux / macOS
 curl -fsSL https://raw.githubusercontent.com/chadstthomas-svg/terrabeam/master/install.sh | sh
 
-# Windows (PowerShell)
+# Windows (PowerShell; on Windows on ARM it installs the native arm64 build)
 irm https://raw.githubusercontent.com/chadstthomas-svg/terrabeam/master/install.ps1 | iex
+
+# Android phones and tablets: in Termux
+pkg install curl && curl -fsSL https://raw.githubusercontent.com/chadstthomas-svg/terrabeam/master/install.sh | sh
 
 # or from source (Rust 1.85+; on Linux older than glibc 2.38 add --no-default-features)
 cargo install --git https://github.com/chadstthomas-svg/terrabeam terrabeam
@@ -64,6 +67,7 @@ The response header `x-engram-sources` lists the passages the model was given.
 | A Tablinum model | `terrabeam run tablinum/<model>-GGUF` | `http://127.0.0.1:8080/v1` |
 | Any GGUF on Hugging Face | `terrabeam run unsloth/Qwen3-8B-GGUF` (or a local `.gguf`) | `http://127.0.0.1:8080/v1` |
 | Ollama, LM Studio, vLLM, llama.cpp, a cloud API | `terrabeam proxy --upstream http://127.0.0.1:11434` | `http://127.0.0.1:8090/v1` |
+| KoboldCpp, llamafile, MLX, mistral.rs, TensorRT-LLM, any server you can start | `terrabeam run <model> --engine koboldcpp`, or `--engine-cmd "<command>"` | `http://127.0.0.1:8080/v1` |
 | Claude Code, Claude Desktop, Cursor, Cline, opencode | `terrabeam mcp` (an MCP tool: `search_library`) | see the guide |
 
 Step-by-step setup for **Open WebUI**, **LM Studio**, **Ollama**, **Claude Code**, **Claude Desktop**, **Cursor**,
@@ -72,7 +76,8 @@ Step-by-step setup for **Open WebUI**, **LM Studio**, **Ollama**, **Claude Code*
 ## The fastest engine on your machine
 
 `terrabeam run` serves a model with the engine that is fastest on your machine: **llama.cpp** (CUDA, Metal or CPU builds),
-**llama.cpp on Vulkan** (AMD and Intel GPUs, and as an alternative on NVIDIA), **vLLM** or **SGLang**. terrabeam's proxy sits in
+**llama.cpp on Vulkan** (AMD and Intel GPUs, and as an alternative on NVIDIA), **vLLM**, **SGLang**, or
+**[xe-serve](https://github.com/SergiioB/xe-serve)** on Intel Arc Xe2 GPUs. terrabeam's proxy sits in
 front of whichever one runs, so memory, the library and the ledger work the same on all of them, and each keeps follow-up
 questions cached (llama.cpp's prompt cache, vLLM's prefix caching, SGLang's radix cache).
 
@@ -80,12 +85,15 @@ questions cached (llama.cpp's prompt cache, vLLM's prefix caching, SGLang's radi
 terrabeam engines unsloth/Qwen3-8B-GGUF --hf-repo Qwen/Qwen3-8B   # which engines can run it here, and why not the others
 terrabeam bench unsloth/Qwen3-8B-GGUF --hf-repo Qwen/Qwen3-8B     # measure each one; run --engine auto then picks the fastest
 terrabeam engines install sglang                                  # vLLM / SGLang in a private venv (uv or pip)
+terrabeam engines install xe-serve                                # Intel Arc: builds xe-serve (needs the Level Zero packages)
 terrabeam run unsloth/Qwen3-8B-GGUF --engine vllm --hf-repo Qwen/Qwen3-8B   # or choose one yourself
 ```
 
 - **What runs where.** llama.cpp serves GGUF files, including quants small enough for a laptop. vLLM and SGLang serve the
   Hugging Face weights (a model's manifest names them, or `--hf-repo`) on NVIDIA GPUs from compute capability 7.0, when the
-  weights and the context fit in VRAM. Looped models and adapters run on llama.cpp.
+  weights and the context fit in VRAM. xe-serve serves XeBit checkpoints (a manifest's `engines` entry `"xe-serve"`, or
+  `--hf-repo`) on Intel Arc Xe2 GPUs (B570, B580, Pro B50 / B60 / B65 / B70), two of them with tensor parallelism; on those
+  GPUs it ranks above llama.cpp's Vulkan build. Looped models and adapters run on llama.cpp.
 - **How it picks.** Measured speed when `terrabeam bench` has measured the model on this machine (saved in `engines.json`), else a
   rule of thumb. One user's decoding is bound by the bytes read per token, so the rule weighs weight size first: vLLM and SGLang
   lead when their weights are about as small as the GGUF (FP8, AWQ), llama.cpp leads against BF16 weights twice its file's size.
@@ -103,6 +111,79 @@ terrabeam run unsloth/Qwen3-8B-GGUF --engine vllm --hf-repo Qwen/Qwen3-8B   # or
 
 vLLM and SGLang prefill fastest; with BF16 weights twice the size of a Q8_0 file, one user's decoding is faster on llama.cpp.
 
+### Other runtimes
+
+terrabeam can also start another runtime and put its proxy in front of it, so memory, the library and the ledger work the
+same there:
+
+| `--engine` | Runtime | Weights | Tested |
+|---|---|---|---|
+| `koboldcpp` | [KoboldCpp](https://github.com/LostRuins/koboldcpp) | the GGUF | 1.126, CPU |
+| `llamafile` | [llamafile](https://github.com/Mozilla-Ocho/llamafile) 0.10 | the GGUF | 0.10.7, CPU |
+| `mlx` | Apple [MLX](https://github.com/ml-explore/mlx-lm) (`mlx_lm.server`) | MLX weights: the manifest's `engines.mlx`, or `--hf-repo` | |
+| `mistralrs` | [mistral.rs](https://github.com/EricLBuehler/mistral.rs) | the GGUF | |
+| `trtllm` | NVIDIA [TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM) (`trtllm-serve`) | Hugging Face weights | |
+| `ollama` | [Ollama](https://ollama.com) on its own port | the GGUF, imported into Ollama's store (a copy) | |
+| `--engine-cmd "..."` | anything that serves the OpenAI API | any | llama.cpp builds |
+
+```sh
+terrabeam run unsloth/Qwen3-8B-GGUF --engine koboldcpp
+terrabeam run unsloth/Qwen3-8B-GGUF --engine-cmd "CUDA_VISIBLE_DEVICES=1 /opt/ik_llama.cpp/llama-server -m {model} --port {port} -c {ctx}"
+```
+
+- **Placeholders:** `{model}` (the GGUF terrabeam downloaded), `{model_dir}`, `{model_file}`, `{hf}` (Hugging Face weights),
+  `{port}` (where terrabeam expects the server), `{ctx}`, `{name}`. Words are split as a shell splits them; leading
+  `NAME=value` words set the runtime's environment; arguments after `--` are appended. `--engine-cmd` with a preset replaces
+  the preset's command line.
+- **Model names:** runtimes that check the request's `model` (MLX, TensorRT-LLM, Ollama) get the name they expect;
+  `--engine-model` sets it for your own command.
+- terrabeam waits until the runtime answers `/health` or `/v1/models`, and stops it with everything it started.
+  `terrabeam engines <model>` shows which runtimes are installed. A runtime that is already running: `terrabeam proxy`.
+
+## Every machine
+
+terrabeam reads the machine and fetches the llama.cpp build made for it, so the same command runs everywhere:
+
+| Machine | What terrabeam runs |
+|---|---|
+| Linux or Windows, x64, NVIDIA | CUDA 13.4 / 13.5 / 12.8 build by driver version; Vulkan as an alternative |
+| Linux or Windows, x64, AMD or Intel GPU | Vulkan build; Intel Arc Xe2 also xe-serve |
+| Apple Silicon Mac | Metal build; 70% of the unified memory as GPU budget |
+| NVIDIA DGX Spark (GB10), Grace, Jetson Thor | CUDA 13 arm64 build; the GPU shares system memory, so the model and its cache are planned against one pool |
+| Jetson Orin (CUDA 12) | Vulkan arm64 build, then CPU |
+| Windows on ARM (Snapdragon X) | native arm64 terrabeam; the Adreno GPU through OpenCL, else Vulkan, CUDA or CPU arm64 builds |
+| Linux on Snapdragon | the Snapdragon build (Adreno OpenCL) when the KGSL driver is present, else Vulkan or CPU |
+| Android phone or tablet (Termux) | Android arm64 build; on Qualcomm chips the Snapdragon build with Adreno OpenCL |
+| Graviton, Ampere, Raspberry Pi 4 / 5, other 64-bit ARM | arm64 build (Vulkan when there is a GPU) |
+
+A release without the exact build (a fork with fewer targets) falls back in order: other CUDA versions, Vulkan, CPU. iOS
+apps cannot start other programs, so on iPhone and iPad terrabeam will come as a library inside an app (next).
+
+## VRAM, RAM, disk
+
+When a model or a conversation does not fit the GPU, terrabeam moves the next thing one tier down instead of giving up:
+
+| Tier | What moves there | How |
+|---|---|---|
+| System RAM | the KV cache, read in place by the GPU | automatic for models whose manifest has `kv_host` (Moon-Beam 3) |
+| Disk | long conversations' caches, between turns and across restarts | `--kv-disk` |
+| Disk | the weights that do not fit RAM, read as the model runs | `--ssd` |
+
+- **Low-bit caches.** `--kv` takes llama.cpp's cache types and TurboQuant ones (`tbq4_0`, `tbq2_0`, `tbq1_0`; 4.1 to 1.1 bits
+  per value; `K:V` for different halves) from a build that has them; a manifest's `kv_auto` lists the ones fitting may pick.
+  Moon-Beam 3 (IQ1_S) on the Staircase benchmark at 1M tokens: `tbq4_0` 85% (91% with the ledger), sums 22 of 32, the same as
+  `q4_0`; `tbq2_0` 81%, sums 13 of 32; `tbq1_0` copies the right numbers but adds them up wrong.
+- **Cache in RAM.** With `kv_host`, the GPU keeps about 200 bytes per token and the cache stays in system memory: Moon-Beam 3
+  holds 1M tokens of `tbq4_0` cache on a 12 GB RTX A2000 at 47 tokens/s, and 10M tokens of `tbq2_0` with 11.4 GB on the GPU.
+- **Conversations on disk.** With `--kv-disk`, llama.cpp writes its cache to `<home>/kv` after each turn of more than
+  `--kv-disk-min` tokens (8192), and terrabeam reads it back when the conversation returns after another one or after a
+  restart. Moon-Beam 3, 77,700-token conversation, RTX A2000: first answer 110.8 s; back after another conversation 1.4 s
+  (0.6 s to read 0.8 GB); after a restart 1.8 s. `--kv-disk-gb` caps the space (64 GB; the oldest go first).
+- **Weights on disk.** With `--ssd`, a model larger than RAM runs anyway: llama.cpp maps the file and reads what does not fit
+  as it goes. terrabeam takes Q4_K_M unless `--quant` says otherwise, and says how many GB come from which disk (NVMe,
+  persistent memory, SSD or hard disk; it warns on a hard disk). Mixture-of-experts models fare best: each token reads only
+  its active experts.
+
 ## Long-conversation memory
 
 A model that "forgets" what was said a million tokens ago usually has not lost the ability to read it: handed the right
@@ -118,7 +199,7 @@ terrabeam run unsloth/Qwen3-8B-GGUF --ledger auto --ledger-window 64K  # convers
 ```
 
 - **Fits your machine.** terrabeam picks the longest context that fits your GPU and RAM, and the KV cache type (f16 when it
-  fits, else q8_0). Change it with `--ctx 128K|2M|3M|max`, `--quant`, `--kv`; `--save` remembers your choice for that model.
+  fits, else q8_0, or the manifest's `kv_auto` list; see [VRAM, RAM, disk](#vram-ram-disk)). Change it with `--ctx 128K|2M|3M|max`, `--quant`, `--kv`; `--save` remembers your choice for that model.
 - **Sliding window.** `--ledger-window 64K` sends only the most recent 64K tokens plus excerpts drawn from the *whole* history;
   the window start moves in blocks, so the cache still holds between moves. With the ledger on, history in context adds little:
   a 128K model answers 100% of Staircase tasks at 1M tokens this way.
@@ -188,6 +269,45 @@ included in a pack, whatever its license.
 
 To turn the library off for one request, send `"engram": false` or the header `X-Engram: off`. To run without it, use
 `--no-engram`.
+
+</details>
+
+<details>
+<summary><b>Contexts past a model's native window</b></summary>
+
+A manifest can declare a context stretch the model was not trained with, for example Moon-Beam 3's YaRN ×3 past its
+native 1M tokens:
+
+```json
+"context": 1048576, "max_context": 1048576,
+"stretch": {"method": "yarn", "factor": 3.0, "native": 1048576}
+```
+
+terrabeam turns it on only when you ask for more than the native window (`--ctx 3M`, or `--ctx max`), so shorter contexts
+run exactly as trained. Fitting by itself stays inside the native window. Each engine gets its own form of it:
+
+| Engine | What terrabeam passes |
+|---|---|
+| llama.cpp (CUDA, Vulkan, Metal, CPU) | `--rope-scaling yarn --rope-scale 3 --yarn-orig-ctx 1048576` (unless you pass `--rope-scaling` yourself) |
+| vLLM | `--hf-overrides`: the model's own RoPE entry from its `config.json` (keeping `rope_theta`, under `text_config` for multimodal models) with YaRN's type, factor and original window, and the stretched `max_position_embeddings` |
+| SGLang | the same entries as `--json-model-override-args` |
+| xe-serve | none: a context past the native window runs on another engine |
+
+Without the stretch, llama.cpp caps every slot at the trained window and refuses longer requests, and vLLM and SGLang
+refuse the length, so the stretch is what makes those contexts run at all. Passkey retrieval with Qwen3-0.6B (native
+32K, YaRN ×4 to 128K; 4 depths per length):
+
+| Engine | 28K | 60K | 100K |
+|---|---|---|---|
+| llama.cpp CUDA, no stretch | 4/4 | refused (40,960-token slots) | refused |
+| llama.cpp CUDA (L40S) | 4/4 | 4/4 | 2/4 |
+| vLLM 0.34 (RTX A2000, 64K context) | 4/4 | 4/4 | |
+| SGLang (L40S) | 4/4 | 4/4 | 4/4 |
+
+**Several GPUs.** The KV cache is split across GPUs, but each GPU also keeps its own work buffers, which grow with the
+context. A manifest can give them as `ctx_bytes_per_token_per_gpu`; the fit counts them once for every GPU after the first.
+A Qwen4-35B-A3B fine-tune (native 1M, YaRN ×3) with `--ctx 3M` on four L40S: terrabeam fits the Q8_0 with an f16 cache
+(137 GB of the GPUs' 184 GB in use), and finds a passkey at 64K (2/2), 1.2M and 2M tokens (prefill 2,518 and 1,674 tok/s).
 
 </details>
 
@@ -294,8 +414,8 @@ See [DESIGN.md](DESIGN.md) for details.
 
 | Command | What it does |
 |---|---|
-| `terrabeam run <model>` | Runs a model with the library and memory. Flags: `--quant`, `--pack`, `--tables`, `--memory`, `--no-engram`, `--library-tool`, `--client-reasoning`, `--adapter`, `--record`, `--cpu`, `--ctx`, `--kv`, `--save`, `--ledger`, `--ledger-window`, `--ledger-evidence`, `--engine`, `--hf-repo`, `--port`, `-- <engine args>` |
-| `terrabeam engines [<model>]` | Lists the engines that can serve a model here, fastest first, with the reason for each one that cannot; `engines install vllm\|sglang` sets one up |
+| `terrabeam run <model>` | Runs a model with the library and memory. Flags: `--quant`, `--pack`, `--tables`, `--memory`, `--no-engram`, `--library-tool`, `--client-reasoning`, `--adapter`, `--record`, `--cpu`, `--ctx`, `--kv`, `--kv-disk`, `--ssd`, `--save`, `--ledger`, `--ledger-window`, `--ledger-evidence`, `--tools`, `--engine`, `--engine-cmd`, `--engine-model`, `--hf-repo`, `--port`, `-- <engine args>` |
+| `terrabeam engines [<model>]` | Lists the engines that can serve a model here, fastest first, with the reason for each one that cannot, and the other runtimes installed; `engines install vllm\|sglang` sets one up, `engines install xe-serve` builds xe-serve for Intel Arc |
 | `terrabeam bench <model>` | Measures each engine that can run the model here and saves the result for `--engine auto` (`--engines`, `--repeats`, `--prompt-tokens`, `--gen`) |
 | `terrabeam proxy --upstream <url>` | Puts the library and memory in front of a server you already run (same flags; `--keep-reasoning` to restore reasoning; `--allow-remote-memory` for a non-local upstream) |
 | `terrabeam env run --tasks <file> --upstream <url>` | Runs tasks through the harness, grades them, and writes per-task solve rates |

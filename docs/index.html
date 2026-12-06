@@ -75,15 +75,19 @@ footer { border-top: 1px solid var(--line); margin-top: 72px; padding: 28px 0 48
     <p class="kick">Quick start</p>
     <h2 class="serif">One command, any model</h2>
     <p class="intro">terrabeam picks the quant and the longest context that fit your GPU or CPU, downloads the model and the matching
-    llama.cpp build, and serves <code>http://127.0.0.1:8080/v1</code>.</p>
-<pre><code># Linux / macOS
+    llama.cpp build for the machine (NVIDIA, AMD and Intel GPUs, Apple Silicon, DGX Spark and Jetson, Snapdragon on Windows,
+    Linux and Android, any 64-bit ARM), and serves <code>http://127.0.0.1:8080/v1</code>. A cache or a model too big for the
+    GPU moves to RAM, then to disk.</p>
+<pre><code># Linux / macOS / Android (Termux)
 curl -fsSL https://raw.githubusercontent.com/chadstthomas-svg/terrabeam/master/install.sh | sh
-# Windows (PowerShell)
+# Windows, x64 or ARM (PowerShell)
 irm https://raw.githubusercontent.com/chadstthomas-svg/terrabeam/master/install.ps1 | iex
 
 terrabeam run tablinum/Moon-Beam-2-8B-A1B-GGUF                         # memory on by default
 terrabeam run unsloth/Qwen3-8B-GGUF --ledger auto --ledger-window 64K  # any GGUF, conversations past its window
-terrabeam proxy --upstream http://127.0.0.1:8000                       # in front of a server you already run</code></pre>
+terrabeam proxy --upstream http://127.0.0.1:8000                       # in front of a server you already run
+terrabeam run unsloth/Qwen3-8B-GGUF --engine koboldcpp                 # or llamafile, mlx, ollama, --engine-cmd "..."
+terrabeam run unsloth/Qwen3-8B-GGUF --kv-disk                         # long conversations kept on disk between turns</code></pre>
   </section>
 
   <section>

@@ -26,6 +26,11 @@ jobs:
           - { os: macos-15,         target: aarch64-apple-darwin,      ext: tar.gz, features: accelerate }
           - { os: macos-15-intel,   target: x86_64-apple-darwin,       ext: tar.gz, features: accelerate }
           - { os: windows-2022,     target: x86_64-pc-windows-msvc,    ext: zip }
+          # Windows on ARM (Snapdragon X): a native build, so terrabeam sees the ARM machine and fetches arm64 llama.cpp builds
+          # (Adreno OpenCL, Vulkan, CUDA, CPU) instead of running emulated x64; candle reranker (no onnxruntime static lib here)
+          - { os: windows-11-arm,   target: aarch64-pc-windows-msvc,   ext: zip, nodefault: true }
+          # Android (Termux on Snapdragon and other ARM phones / tablets): NDK build, candle reranker
+          - { os: ubuntu-24.04,     target: aarch64-linux-android,     ext: tar.gz, nodefault: true, ndk: true }
     runs-on: ${{ matrix.os }}
     env:
       TAG: ${{ inputs.tag || github.ref_name }}
@@ -40,7 +45,14 @@ jobs:
         with:
           key: ${{ matrix.target }}
       - name: build
-        run: cargo build --release --locked -p terrabeam --target ${{ matrix.target }} ${{ (matrix.compat || matrix.features) && '--no-default-features' || '' }} ${{ matrix.features && format('--features {0}', matrix.features) || '' }}
+        if: ${{ !matrix.ndk }}
+        run: cargo build --release --locked -p terrabeam --target ${{ matrix.target }} ${{ (matrix.compat || matrix.features || matrix.nodefault) && '--no-default-features' || '' }} ${{ matrix.features && format('--features {0}', matrix.features) || '' }}
+      - name: build (Android NDK)
+        if: ${{ matrix.ndk }}
+        shell: bash
+        run: |
+          cargo install cargo-ndk --locked
+          cargo ndk -t arm64-v8a --platform 24 build --release --locked -p terrabeam --no-default-features
       - name: package (unix)
         if: matrix.ext == 'tar.gz'
         shell: bash

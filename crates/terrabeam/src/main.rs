@@ -11,6 +11,8 @@ mod libtools;
 mod record;
 mod hw;
 mod inject;
+mod kvdisk;
+mod kvcache;
 mod ledger;
 mod manifest;
 mod mcp;
@@ -18,6 +20,7 @@ mod memory;
 mod packs;
 mod proxy;
 mod run;
+mod runtime;
 
 use anyhow::{Context, Result};
 use axum::extract::{Query, State};
@@ -54,7 +57,8 @@ enum Cmd {
     /// Engram retrieval service: GET /health, GET /search?q=&k=&tables=, POST /inject
     Serve(ServeArgs),
     /// Which inference engines can serve a model here, fastest first: terrabeam engines [<model> [run options]];
-    /// terrabeam engines install vllm|sglang [version] sets one up in a private venv
+    /// terrabeam engines install vllm|sglang [version] sets one up in a private venv; terrabeam engines install xe-serve [tag]
+    /// builds xe-serve for Intel Arc Xe2 GPUs
     Engines {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -154,7 +158,7 @@ async fn main() -> Result<()> {
         Cmd::Bench(a) => bench::bench(a).await,
         Cmd::Engines { args } => {
             if args.first().map(String::as_str) == Some("install") {
-                let e = args.get(1).and_then(|x| engine::Engine::parse(x)).context("terrabeam engines install vllm|sglang [version]")?;
+                let e = args.get(1).and_then(|x| engine::Engine::parse(x)).context("terrabeam engines install vllm|sglang [version], or xe-serve [tag]")?;
                 return engine::install(&fetch::home(), e, args.get(2).map(String::as_str));
             }
             if args.is_empty() || args[0].starts_with('-') {
