@@ -18,7 +18,10 @@ use std::time::{Duration, Instant};
 const EMBED_REPO: (&str, &str) = ("sentence-transformers/static-retrieval-mrl-en-v1", "f60985c706f192d45d218078e49e5a8b6f15283a");
 const EMBED_FILES: &[&str] = &["0_StaticEmbedding/tokenizer.json", "0_StaticEmbedding/model.safetensors"];
 const CE_REPO: (&str, &str) = ("cross-encoder/ms-marco-MiniLM-L6-v2", "233902d25c440f23af6f7d6e94d2946bac0bee0a");
+#[cfg(feature = "ort")]
 const CE_FILES: &[&str] = &["config.json", "tokenizer.json", "onnx/model.onnx"];
+#[cfg(not(feature = "ort"))]
+const CE_FILES: &[&str] = &["config.json", "tokenizer.json", "model.safetensors"];
 /// upstream release for manifests that pin none (any GGUF repo): b13002 runs Qwen4 (`qwen4exp`) and every flag terrabeam passes
 const DEFAULT_LLAMA_TAG: &str = "b13002";
 const DEFAULT_LLAMA_REPO: &str = "ggml-org/llama.cpp";
@@ -800,7 +803,9 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
         let hv = if chosen == engine::Engine::Vulkan { hw::Hw { accel: hw::Accel::Vulkan, ..h.clone() } } else { h.clone() };
         let gguf = files.get(&q, &c).await?;
         let gpu = matches!(h.accel, hw::Accel::Cuda { .. } | hw::Accel::Metal | hw::Accel::Vulkan | hw::Accel::Adreno);
-        if let Some(n) = past_ram_note(&h, &q, &gguf, a.ssd, &a.extra) {
+        let over_ram = past_ram_note(&h, &q, &gguf, a.ssd, &a.extra);
+        let ssd_stream = a.ssd || over_ram.is_some();
+        if let Some(n) = over_ram {
             eprintln!("terrabeam: {n}");
         }
         let mtp = match (&m.mtp, gpu && !a.no_mtp) {
@@ -877,6 +882,9 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
         if let Some((d, n)) = &mtp {
             args.extend(["-md".into(), d.to_string_lossy().into(), "-ngld".into(), "99".into(), "--spec-type".into(), "draft-mtp".into(),
                 "--spec-draft-n-max".into(), n.to_string()]);
+        } else if !a.no_mtp && m.host_tensors.iter().any(|t| t == "per_layer_token_embd") && !given(&["--spec-type"]) {
+            // Qwen4 (`qwen4exp`) bakes its `nextn` MTP head into the main GGUF
+            args.extend(["--spec-type".into(), "ngram-mod,draft-mtp".into(), "--spec-draft-n-max".into(), "3".into()]);
         }
         if let Some((_, f, scale)) = &adapter {
             args.extend(["--lora-scaled".into(), format!("{}:{scale}", f.to_string_lossy())]);
@@ -894,6 +902,9 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
             }
         }
         args.extend(long_ctx_args(ctx, h.ram_mib, &a.extra));
+        if ssd_stream {
+            args.extend(ssd_offload_args(h.ram_mib, &args, &a.extra));
+        }
         if let Some(d) = &kv_dir {
             args.extend(["--slot-save-path".into(), d.to_string_lossy().into()]);
             if ctx <= 262_144 && !given(&["-np", "--parallel"]) {
@@ -1102,6 +1113,34 @@ fn long_ctx_args(ctx: u32, ram_mib: u64, extra: &[String]) -> Vec<String> {
     }
     if !has(&["-cram", "--cache-ram"]) {
         out.extend(["--cache-ram".to_string(), (ram_mib / 4).clamp(2048, 32768).to_string()]);
+    }
+    out
+}
+
+/// llama-server options for SSD-offloaded / over-RAM models: keep weights memory-mapped, read sparse/engram
+/// tensors lazily on demand, skip private `CPU_REPACK` heap duplication, and cap prompt-cache / parallel slots.
+fn ssd_offload_args(ram_mib: u64, existing: &[String], extra: &[String]) -> Vec<String> {
+    let mut out = vec![];
+    let has = |names: &[&str]| {
+        existing.iter().chain(extra.iter()).any(|x| {
+            names.contains(&x.as_str()) || names.iter().any(|n| x.starts_with(&format!("{n}=")))
+        })
+    };
+    if !has(&["-lm", "--load-mode"]) {
+        out.extend(["--load-mode".to_string(), "mmap".to_string()]);
+    }
+    if !has(&["-lzm", "--lazy-mode"]) {
+        out.extend(["--lazy-mode".to_string(), "on".to_string()]);
+    }
+    if !has(&["--no-repack"]) {
+        out.push("--no-repack".to_string());
+    }
+    if !has(&["-np", "--parallel"]) {
+        out.extend(["-np".to_string(), "1".to_string()]);
+    }
+    if !has(&["-cram", "--cache-ram"]) {
+        let cram = if ram_mib <= 20_480 { 512 } else { (ram_mib / 8).clamp(512, 4096) };
+        out.extend(["--cache-ram".to_string(), cram.to_string()]);
     }
     out
 }
@@ -1981,5 +2020,13 @@ mod fit_tests {
         assert_eq!(host_ot(&["a".into(), "b".into()]).as_deref(), Some("a=CPU,b=CPU"));
         assert_eq!(host_ot(&[]), None);
         assert_eq!(qwen4().mmproj.unwrap().file, "mmproj-F16.gguf");
+    }
+
+    #[test]
+    fn ssd_offload_args_respects_overrides_and_low_ram() {
+        let a = ssd_offload_args(16 * 1024, &[], &[]);
+        assert_eq!(a, vec!["--load-mode", "mmap", "--lazy-mode", "on", "--no-repack", "-np", "1", "--cache-ram", "512"]);
+        let b = ssd_offload_args(64 * 1024, &["--cache-ram".into(), "4096".into()], &["--no-repack".into()]);
+        assert_eq!(b, vec!["--load-mode", "mmap", "--lazy-mode", "on", "-np", "1"]);
     }
 }
