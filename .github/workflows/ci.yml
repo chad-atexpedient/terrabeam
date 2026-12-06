@@ -11,10 +11,11 @@ jobs:
         include:
           - { os: ubuntu-24.04 }
           # every ARM class the release ships: Linux ARM (Graviton, Ampere, DGX Spark's Grace, Raspberry Pi 4/5), Apple Silicon,
-          # Windows on ARM; feature flags as in release.yml
-          - { os: ubuntu-24.04-arm }
-          - { os: macos-15, flags: --no-default-features --features accelerate }
-          - { os: windows-11-arm, flags: --no-default-features }
+          # Windows on ARM; feature flags as in release.yml. Release mode, as shipped: candle's gemm-f16 fp16 assembly does not
+          # build in debug mode on aarch64 Linux
+          - { os: ubuntu-24.04-arm, flags: --release }
+          - { os: macos-15, flags: --release --no-default-features --features accelerate }
+          - { os: windows-11-arm, flags: --release --no-default-features }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
