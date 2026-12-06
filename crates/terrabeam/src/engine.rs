@@ -36,6 +36,9 @@ pub enum Engine {
     /// checkpoints (terrabeam 0.7)
     #[serde(rename = "xe-serve")]
     XeServe,
+    /// another runtime started from a command line: a preset or `--engine-cmd` (see [`crate::runtime`]); never chosen by auto
+    #[serde(rename = "custom")]
+    Custom,
 }
 
 pub const ALL: [Engine; 5] = [Engine::XeServe, Engine::Sglang, Engine::Vllm, Engine::LlamaCpp, Engine::Vulkan];
@@ -48,6 +51,7 @@ impl Engine {
             Engine::Vllm => "vllm",
             Engine::Sglang => "sglang",
             Engine::XeServe => "xe-serve",
+            Engine::Custom => "custom",
         }
     }
     pub fn parse(s: &str) -> Option<Engine> {
@@ -57,6 +61,7 @@ impl Engine {
             "vllm" => Some(Engine::Vllm),
             "sglang" => Some(Engine::Sglang),
             "xe-serve" | "xeserve" | "xe" | "arc" => Some(Engine::XeServe),
+            x if x == "custom" || crate::runtime::preset(x).is_some() => Some(Engine::Custom),
             _ => None,
         }
     }
@@ -116,7 +121,8 @@ pub fn check_engine(s: &str) -> Result<String, String> {
     if s.eq_ignore_ascii_case("auto") || Engine::parse(s).is_some() {
         Ok(s.to_ascii_lowercase())
     } else {
-        Err("auto, llama.cpp, vulkan, vllm, sglang or xe-serve".into())
+        Err(format!("auto, llama.cpp, vulkan, vllm, sglang, xe-serve, custom (with --engine-cmd) or a runtime: {}",
+            crate::runtime::RUNTIMES.iter().map(|r| r.name).collect::<Vec<_>>().join(", ")))
     }
 }
 
@@ -416,6 +422,7 @@ pub fn rank(h: &Hw, env: &Env, m: &Manifest, ctx: u64, gguf: Option<u64>, hf_rep
                     Accel::Cuda { .. } => "CUDA",
                     Accel::Metal => "Metal",
                     Accel::Vulkan => "Vulkan",
+                    Accel::Adreno => "Adreno OpenCL",
                     Accel::Cpu => "CPU",
                 };
                 if m.quants.is_empty() {
@@ -443,6 +450,8 @@ pub fn rank(h: &Hw, env: &Env, m: &Manifest, ctx: u64, gguf: Option<u64>, hf_rep
                     c.why = "llama.cpp Vulkan build on NVIDIA (usually slower than CUDA)".into();
                 }
             }
+            // started only when asked for (a preset or --engine-cmd), never ranked
+            Engine::Custom => {}
             Engine::XeServe => {
                 let spec = hf_spec(m, e, hf_repo);
                 if m.loop_cfg.is_some() {

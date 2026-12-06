@@ -62,6 +62,8 @@ pub struct Px {
     /// what was injected into recent long user turns (key: conversation + original text), put back when a client re-sends
     /// such a turn earlier in a later request, so its cached prefix stays identical
     pub sticky: Mutex<VecDeque<(u64, Arc<String>)>>,
+    /// long conversations' KV caches on disk (`--kv-disk`): restored before a request, saved after a long one
+    pub kvdisk: Option<Arc<crate::kvdisk::KvDisk>>,
 }
 
 const STICKY_CAP: usize = 4;
@@ -127,7 +129,7 @@ impl Px {
         Px {
             upstream, http: http_client(), eg, tables, format, k, model, served: None, mem, mem_k: 3, history: None, recorder: None,
             library_tool: false, toolset: Default::default(), max_steps: 6, harness: String::new(), cache: Mutex::new((HashMap::new(), VecDeque::new())),
-            max_body: 256 << 20, tools: vec![], ledger: None, sticky: Mutex::new(VecDeque::new()),
+            max_body: 256 << 20, tools: vec![], ledger: None, sticky: Mutex::new(VecDeque::new()), kvdisk: None,
         }
     }
 }
@@ -269,11 +271,17 @@ pub struct Fin {
     pub hidden: Vec<Value>,
     pub steps: usize,
     pub t0: Instant,
+    /// the conversation's key when its KV cache goes to disk after this request (see [`crate::kvdisk`])
+    pub kv_save: Option<String>,
 }
 
 impl Fin {
     /// `fin` = the model's final message (with reasoning); `visible` = what the client received.
     pub fn done(&self, fin: &Assembled, visible: &Value) {
+        if let (Some(kd), Some(key)) = (self.px.kvdisk.clone(), self.kv_save.clone()) {
+            let px = self.px.clone();
+            tokio::spawn(async move { kd.save(&px.http, &px.upstream, &key).await });
+        }
         let content = visible["content"].as_str().unwrap_or_default();
         if let Some(q) = &self.remember {
             self.px.mem.add(&self.user, &self.session, "user", q);
@@ -457,16 +465,21 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
         tools.extend(px.tools.iter().filter(|t| !have.iter().any(|h| Some(h.as_str()) == t["function"]["name"].as_str())).cloned());
         v["tools"] = Value::Array(tools);
     }
+    // the conversation's cache back from disk when another one holds the slot (the prompt is final here)
+    let kv_save = match &px.kvdisk {
+        Some(kd) => kd.before(&px.http, &px.upstream, &v).await,
+        None => None,
+    };
     let fin = Fin {
         px: px.clone(), user, session, remember: if mem_on { question } else { None }, mem_on, lib_on, prev_user, request,
         sent: if px.recorder.is_some() { v["messages"].as_array().cloned().unwrap_or_default() } else { vec![] },
-        tools: v.get("tools").cloned(), sources, hidden: vec![], steps: 1, t0,
+        tools: v.get("tools").cloned(), sources, hidden: vec![], steps: 1, t0, kv_save,
     };
     if tool_loop {
         let stream = v["stream"].as_bool().unwrap_or(false);
         return tool_loop_resp(px, headers, v, fin, stream, extra).await;
     }
-    let needs_fin = fin.remember.is_some() || px.history.is_some() || px.recorder.is_some();
+    let needs_fin = fin.remember.is_some() || px.history.is_some() || px.recorder.is_some() || fin.kv_save.is_some();
     send(&px, &headers, serde_json::to_vec(&v).unwrap_or(body.to_vec()), extra, needs_fin.then_some(fin)).await
 }
 

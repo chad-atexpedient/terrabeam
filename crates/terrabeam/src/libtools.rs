@@ -1,5 +1,6 @@
 //! Tools the model can call itself, run by terrabeam: `search_library` (the library), `remember` / `recall` (memory),
-//! `recall_conversation` (the session ledger: this conversation and any long document in it).
+//! `recall_conversation` (the session ledger: this conversation and any long document in it), `calculate` (exact arithmetic,
+//! for low-bit quants that find the right figures but add them up wrong).
 //! One definition and one executor shared by the MCP server and the proxy's tool loop, so a model trained on either sees the
 //! same tool names, schemas and result layout.
 
@@ -11,6 +12,7 @@ pub const SEARCH: &str = "search_library";
 pub const REMEMBER: &str = "remember";
 pub const RECALL: &str = "recall";
 pub const RECALL_CONV: &str = "recall_conversation";
+pub const CALC: &str = "calculate";
 
 /// Which of terrabeam's tools a server offers (fixed per server: the list is rendered near the start of the prompt).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -18,11 +20,12 @@ pub struct ToolSet {
     pub library: bool,
     pub memory: bool,
     pub conversation: bool,
+    pub calc: bool,
 }
 
 impl ToolSet {
     pub fn is_empty(&self) -> bool {
-        !self.library && !self.memory && !self.conversation
+        !self.library && !self.memory && !self.conversation && !self.calc
     }
 
     /// The harness id's `tool=` field: "library" (memory tools ride along with it, as before), "library+conversation", "none".
@@ -36,6 +39,9 @@ impl ToolSet {
         if self.conversation {
             v.push("conversation");
         }
+        if self.calc {
+            v.push("calc");
+        }
         if v.is_empty() {
             "none".into()
         } else {
@@ -43,7 +49,7 @@ impl ToolSet {
         }
     }
 
-    /// From a `--tools` list ("library,memory,conversation").
+    /// From a `--tools` list ("library,memory,conversation,calc").
     pub fn parse(list: &[String]) -> anyhow::Result<Self> {
         let mut t = ToolSet::default();
         for x in list.iter().map(|s| s.trim().to_ascii_lowercase()) {
@@ -51,8 +57,9 @@ impl ToolSet {
                 "library" => t.library = true,
                 "memory" => t.memory = true,
                 "conversation" => t.conversation = true,
+                "calc" | "calculator" => t.calc = true,
                 "none" | "" => {}
-                o => anyhow::bail!("unknown tool set {o:?} (library, memory, conversation)"),
+                o => anyhow::bail!("unknown tool set {o:?} (library, memory, conversation, calc)"),
             }
         }
         Ok(t)
@@ -60,6 +67,8 @@ impl ToolSet {
 }
 
 pub const CONV_DESC: &str = "Search this conversation (and any long document pasted into it) for what answers a question: earlier statements, later updates, and sentences of the document. Returns excerpts with their turn or sentence numbers, oldest first. Use it when the answer depends on something said or written much earlier.";
+
+pub const CALC_DESC: &str = "Exact arithmetic: + - * / and parentheses on numbers, which may carry $, thousands commas or a trailing %, e.g. 6,150 + 15,050 or (27,050 - 1,500) * 12 or 8% * 40,000. Use it for every total, sum, difference or percentage instead of working the numbers out yourself.";
 
 pub const SEARCH_DESC: &str = "Search the Tablinum knowledge library (Wikipedia-style reference, law, software docs, research papers, Stack Exchange, open textbooks) and return the best passages for a question. Use a passage only if it states the answer.";
 
@@ -80,6 +89,9 @@ pub fn specs(ts: ToolSet) -> Vec<(&'static str, &'static str, Value)> {
             json!({"type": "object", "properties": {"query": {"type": "string", "description": "what to look for, in plain words"}, "k": {"type": "integer", "minimum": 1, "maximum": 12, "description": "excerpts to return (default 6)"}}, "required": ["query"]}),
         ));
     }
+    if ts.calc {
+        t.push((CALC, CALC_DESC, json!({"type": "object", "properties": {"expression": {"type": "string", "description": "the arithmetic, e.g. 6,150 + 15,050"}}, "required": ["expression"]})));
+    }
     if ts.memory {
         t.push((REMEMBER, "Save a short note to the user's persistent memory (credentials are redacted).", json!({"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]})));
         t.push((RECALL, "Find notes in the user's persistent memory that relate to a question.", json!({"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]})));
@@ -93,7 +105,7 @@ pub fn openai_tools(ts: ToolSet) -> Vec<Value> {
 }
 
 pub fn is_ours(name: &str, ts: ToolSet) -> bool {
-    (ts.library && name == SEARCH) || (ts.memory && (name == REMEMBER || name == RECALL)) || (ts.conversation && name == RECALL_CONV)
+    (ts.library && name == SEARCH) || (ts.memory && (name == REMEMBER || name == RECALL)) || (ts.conversation && name == RECALL_CONV) || (ts.calc && name == CALC)
 }
 
 /// Passages as a tool result: `[1] (table: title) text`, blank line between.
@@ -171,8 +183,121 @@ pub async fn exec(name: &str, args: &Value, c: &Ctx<'_>) -> (String, bool, Vec<S
                 (p.iter().enumerate().map(|(i, t)| format!("[{}] {t}", i + 1)).collect::<Vec<_>>().join("\n"), false, vec![])
             }
         }
+        CALC => {
+            let e = args["expression"].as_str().unwrap_or("").trim();
+            if e.is_empty() {
+                return ("expression is required".into(), true, vec![]);
+            }
+            match calc(e) {
+                Ok(x) => (format!("{e} = {}", fmt_num(x)), false, vec![]),
+                Err(m) => (format!("cannot evaluate {e:?}: {m}"), true, vec![]),
+            }
+        }
         other => (format!("unknown tool: {other}"), true, vec![]),
     }
+}
+
+/// Evaluate `+ - * /`, parentheses and unary minus; `$`, `,` between digits and spaces are ignored, `x` / `×` multiply, `÷`
+/// divides, a trailing `%` divides by 100.
+pub fn calc(expr: &str) -> Result<f64, String> {
+    let s: Vec<char> = expr.chars().filter(|c| !matches!(c, '$' | ',' | ' ' | '\t' | '\u{a0}')).collect();
+    let mut p = Calc { s, i: 0 };
+    let v = p.sum()?;
+    if p.i < p.s.len() {
+        return Err(format!("unexpected {:?}", p.s[p.i]));
+    }
+    if !v.is_finite() {
+        return Err("division by zero".into());
+    }
+    Ok(v)
+}
+
+struct Calc {
+    s: Vec<char>,
+    i: usize,
+}
+
+impl Calc {
+    fn peek(&self) -> Option<char> {
+        self.s.get(self.i).copied()
+    }
+    fn sum(&mut self) -> Result<f64, String> {
+        let mut v = self.product()?;
+        while let Some(c @ ('+' | '-' | '\u{2212}')) = self.peek() {
+            self.i += 1;
+            let r = self.product()?;
+            v = if c == '+' { v + r } else { v - r };
+        }
+        Ok(v)
+    }
+    fn product(&mut self) -> Result<f64, String> {
+        let mut v = self.unary()?;
+        while let Some(c @ ('*' | '/' | 'x' | 'X' | '\u{d7}' | '\u{f7}')) = self.peek() {
+            self.i += 1;
+            let r = self.unary()?;
+            v = if matches!(c, '/' | '\u{f7}') { v / r } else { v * r };
+        }
+        Ok(v)
+    }
+    fn unary(&mut self) -> Result<f64, String> {
+        match self.peek() {
+            Some('-' | '\u{2212}') => {
+                self.i += 1;
+                Ok(-self.unary()?)
+            }
+            Some('+') => {
+                self.i += 1;
+                self.unary()
+            }
+            _ => self.atom(),
+        }
+    }
+    fn atom(&mut self) -> Result<f64, String> {
+        let mut v = match self.peek() {
+            Some('(') => {
+                self.i += 1;
+                let v = self.sum()?;
+                if self.peek() != Some(')') {
+                    return Err("missing )".into());
+                }
+                self.i += 1;
+                v
+            }
+            Some(c) if c.is_ascii_digit() || c == '.' => {
+                let st = self.i;
+                while self.peek().is_some_and(|c| c.is_ascii_digit() || c == '.') {
+                    self.i += 1;
+                }
+                let t: String = self.s[st..self.i].iter().collect();
+                t.parse::<f64>().map_err(|_| format!("bad number {t}"))?
+            }
+            Some(c) => return Err(format!("unexpected {c:?}")),
+            None => return Err("unexpected end".into()),
+        };
+        while self.peek() == Some('%') {
+            self.i += 1;
+            v /= 100.0;
+        }
+        Ok(v)
+    }
+}
+
+/// A result as people write it: thousands commas, at most 6 decimals, no trailing zeros (21200 -> 21,200; 0.125 -> 0.125).
+pub fn fmt_num(x: f64) -> String {
+    let neg = x < 0.0;
+    let r = (x.abs() * 1e6).round() / 1e6;
+    let int = r.trunc();
+    let frac = format!("{:.6}", r - int);
+    let frac = frac.trim_start_matches('0').trim_end_matches('0').trim_end_matches('.');
+    let digits = format!("{int:.0}");
+    let mut out = String::new();
+    for (k, ch) in digits.chars().enumerate() {
+        if k > 0 && (digits.len() - k) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    format!("{}{out}{frac}", if neg && r != 0.0 { "-" } else { "" })
 }
 
 /// Tool-call arguments arrive as a JSON string (OpenAI) or, from some servers, as an object.
@@ -190,7 +315,7 @@ mod tests {
 
     #[test]
     fn tool_sets_list_and_name_their_tools() {
-        let lib = ToolSet { library: true, memory: true, conversation: false };
+        let lib = ToolSet { library: true, memory: true, conversation: false, calc: false };
         assert_eq!(lib.id(), "library", "the library tool with memory keeps its old harness id");
         assert_eq!(specs(lib).iter().map(|t| t.0).collect::<Vec<_>>(), vec![SEARCH, REMEMBER, RECALL]);
         let conv = ToolSet::parse(&["conversation".into()]).unwrap();
@@ -199,5 +324,24 @@ mod tests {
         assert_eq!(ToolSet::parse(&["library".into(), "conversation".into()]).unwrap().id(), "library+conversation");
         assert!(ToolSet::parse(&["web".into()]).is_err());
         assert_eq!(ToolSet::default().id(), "none");
+        let c = ToolSet::parse(&["conversation".into(), "calc".into()]).unwrap();
+        assert_eq!(c.id(), "conversation+calc");
+        assert!(is_ours(CALC, c) && specs(c).iter().any(|t| t.0 == CALC));
+    }
+
+    #[test]
+    fn calculate_is_exact_and_reads_money() {
+        let v = |e: &str| calc(e).map(fmt_num);
+        assert_eq!(v("6,150 + 15,050").as_deref(), Ok("21,200"));
+        assert_eq!(v("$27,050 + $26,500").as_deref(), Ok("53,550"));
+        assert_eq!(v("(27,050 - 1,500) * 12").as_deref(), Ok("306,600"));
+        assert_eq!(v("8% * 40,000").as_deref(), Ok("3,200"));
+        assert_eq!(v("1/8").as_deref(), Ok("0.125"));
+        assert_eq!(v("0.1 + 0.2").as_deref(), Ok("0.3"));
+        assert_eq!(v("-(2 - 5) x 3").as_deref(), Ok("9"));
+        assert_eq!(v("12 \u{d7} 3 \u{f7} 4").as_deref(), Ok("9"));
+        assert_eq!(v("1000000 - 1").as_deref(), Ok("999,999"));
+        assert_eq!(v("-1234.5").as_deref(), Ok("-1,234.5"));
+        assert!(calc("1/0").is_err() && calc("2 +").is_err() && calc("(1").is_err() && calc("rm -rf").is_err());
     }
 }

@@ -64,7 +64,7 @@ pub async fn mcp(a: McpArgs) -> Result<()> {
 const TABLES_TOOL: &str = "library_tables";
 
 fn toolset(mode: memory::Mode) -> libtools::ToolSet {
-    libtools::ToolSet { library: true, memory: mode != memory::Mode::Off, conversation: false }
+    libtools::ToolSet { library: true, memory: mode != memory::Mode::Off, conversation: false, calc: false }
 }
 
 fn tools(mode: memory::Mode) -> Value {

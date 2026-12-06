@@ -4,8 +4,15 @@ $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"   # Windows PowerShell 5.1's progress bar slows downloads to a crawl
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $repo = "chadstthomas-svg/terrabeam"
-$t = "x86_64-pc-windows-msvc"   # also runs on Windows on ARM (x64 emulation)
 $tag = if ($env:TERRABEAM_VERSION) { $env:TERRABEAM_VERSION } else { (Invoke-RestMethod "https://api.github.com/repos/$repo/releases?per_page=1")[0].tag_name }
+# Windows on ARM: the native arm64 build when the release has one (Win32_Processor.Architecture 12 = ARM64, also from an
+# emulated x64 PowerShell), else the x64 build under emulation
+$t = "x86_64-pc-windows-msvc"
+if ((Get-CimInstance Win32_Processor | Select-Object -First 1).Architecture -eq 12) {
+  $names = (Invoke-RestMethod "https://api.github.com/repos/$repo/releases/tags/$tag").assets.name
+  if ($names -contains "terrabeam-$tag-aarch64-pc-windows-msvc.zip") { $t = "aarch64-pc-windows-msvc" }
+  else { Write-Host "terrabeam: $tag has no Windows ARM build; using the x64 build (emulated)" }
+}
 $f = "terrabeam-$tag-$t.zip"
 $dir = Join-Path $env:LOCALAPPDATA "terrabeam"; New-Item -ItemType Directory -Force -Path $dir | Out-Null
 $zip = Join-Path $env:TEMP $f

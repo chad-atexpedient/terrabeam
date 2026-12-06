@@ -5,7 +5,10 @@ set -eu
 REPO=chadstthomas-svg/terrabeam
 BIN=${TERRABEAM_BIN:-$HOME/.local/bin}
 os=$(uname -s); arch=$(uname -m)
+# Android (Termux): the NDK build
+[ "$(uname -o 2>/dev/null)" = Android ] && os=Android
 case "$os-$arch" in
+  Android-aarch64) t=aarch64-linux-android ;;
   Linux-x86_64)  t=x86_64-unknown-linux-gnu ;;
   Linux-aarch64|Linux-arm64) t=aarch64-unknown-linux-gnu ;;
   Darwin-arm64)  t=aarch64-apple-darwin ;;

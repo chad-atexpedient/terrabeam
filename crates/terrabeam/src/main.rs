@@ -11,6 +11,8 @@ mod libtools;
 mod record;
 mod hw;
 mod inject;
+mod kvdisk;
+mod kvcache;
 mod ledger;
 mod manifest;
 mod mcp;
@@ -18,6 +20,7 @@ mod memory;
 mod packs;
 mod proxy;
 mod run;
+mod runtime;
 
 use anyhow::{Context, Result};
 use axum::extract::{Query, State};

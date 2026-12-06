@@ -6,7 +6,7 @@
 
 use crate::history::History;
 use crate::record::Recorder;
-use crate::{engine, fetch, hw, inject, ledger, libtools, manifest::{EngramSpec, FileSpec, HarnessSpec, Manifest, Quant}, memory, packs, proxy};
+use crate::{engine, fetch, hw, inject, ledger, libtools, manifest::{EngramSpec, FileSpec, HarnessSpec, Manifest, Quant}, memory, packs, proxy, runtime};
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -129,7 +129,7 @@ pub struct HarnessArgs {
     /// memory notes recalled per request [default: 3]
     #[arg(long)]
     pub mem_k: Option<usize>,
-    /// terrabeam's tools the model may call: library, memory, conversation (comma list; default: the library tool when
+    /// terrabeam's tools the model may call: library, memory, conversation, calc (comma list; default: the library tool when
     /// it is on, with remember / recall when memory is on, plus recall_conversation with --ledger tool|both)
     #[arg(long, value_delimiter = ',')]
     pub tools: Option<Vec<String>>,
@@ -150,8 +150,9 @@ pub struct RunArgs {
     /// quant to use (default: the best one that fits this machine)
     #[arg(long)]
     pub quant: Option<String>,
-    /// KV cache type (default: f16 when it fits, else q8_0)
-    #[arg(long, value_parser = ["f16", "q8_0", "q4_0"])]
+    /// KV cache type (default: f16 when it fits, else q8_0): f16, q8_0, q4_0, or a TurboQuant cache (tbq4_0 .. tbq1_0, needs a
+    /// llama.cpp build with them); K:V gives the halves different types, e.g. tbq1_0:tbq2_0
+    #[arg(long, value_parser = crate::kvcache::parse)]
     pub kv: Option<String>,
     /// remember this model's --ctx / --quant / --kv for the next runs (--save alone forgets them: back to fitting)
     #[arg(long)]
@@ -185,9 +186,32 @@ pub struct RunArgs {
     #[arg(long, env = "TERRABEAM_LLAMA_SERVER")]
     pub llama_server: Option<PathBuf>,
     /// inference engine: auto (the fastest that runs this model here: measured by `terrabeam bench`, else a rule of thumb),
-    /// llama.cpp, vulkan, vllm or sglang [default: auto]
+    /// llama.cpp, vulkan, vllm, sglang, xe-serve, or another runtime terrabeam starts and fronts: mlx, koboldcpp, llamafile,
+    /// mistralrs, trtllm, ollama, custom (--engine-cmd) [default: auto]
     #[arg(long, value_parser = engine::check_engine)]
     pub engine: Option<String>,
+    /// start any runtime with this command line instead (implies --engine custom; with a preset, replaces its command line).
+    /// Placeholders: {model} (the GGUF terrabeam downloaded), {model_dir}, {model_file}, {hf} (--hf-repo or the manifest's
+    /// weights), {port} (where terrabeam expects it), {ctx}, {name}. Example: --engine-cmd "llama-server -m {model} --port {port}"
+    #[arg(long, env = "TERRABEAM_ENGINE_CMD")]
+    pub engine_cmd: Option<String>,
+    /// the model name that runtime expects in requests (each request's `model` is rewritten to it)
+    #[arg(long)]
+    pub engine_model: Option<String>,
+    /// keep long conversations' KV caches on disk (llama.cpp, one slot): saved after each long turn, read back when the
+    /// conversation returns after another one or after a restart, so it resumes without reading the whole prompt again
+    #[arg(long, env = "TERRABEAM_KV_DISK")]
+    pub kv_disk: bool,
+    /// most disk space the saved caches may take, GB (the oldest go first)
+    #[arg(long, default_value_t = 64)]
+    pub kv_disk_gb: u64,
+    /// keep conversations from this many tokens of prompt
+    #[arg(long, default_value_t = 8192)]
+    pub kv_disk_min: usize,
+    /// let the model be larger than RAM: llama.cpp maps the file and reads the weights it needs from the disk as it runs
+    /// (NVMe or persistent memory: usable, MoE models best; a hard disk: far too slow). Picks Q4_K_M unless --quant is given
+    #[arg(long, env = "TERRABEAM_SSD")]
+    pub ssd: bool,
     /// Hugging Face weights (safetensors) for vLLM / SGLang when the model's manifest names none
     #[arg(long)]
     pub hf_repo: Option<String>,
@@ -269,9 +293,9 @@ pub fn build_px(upstream: String, lib: Option<(Arc<engram::Engram>, Vec<String>)
             if t.library && !has_lib {
                 eprintln!("terrabeam: --tools library needs the library (it is off); not offered");
             }
-            libtools::ToolSet { library: t.library && has_lib, memory: t.memory && mem_on, conversation: t.conversation && conv }
+            libtools::ToolSet { library: t.library && has_lib, memory: t.memory && mem_on, conversation: t.conversation && conv, calc: t.calc }
         }
-        None => libtools::ToolSet { library: tool && has_lib, memory: tool && has_lib && mem_on, conversation: conv },
+        None => libtools::ToolSet { library: tool && has_lib, memory: tool && has_lib && mem_on, conversation: conv, calc: false },
     };
     px.toolset = ts;
     px.library_tool = ts.library;
@@ -500,6 +524,7 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
     eprintln!("terrabeam: {} | {}", m.name, h.describe());
     let fixed = match &a.quant {
         Some(n) => Some(m.quant(n).with_context(|| format!("no quant {n} (have: {})", m.quants.iter().map(|q| q.name.as_str()).collect::<Vec<_>>().join(", ")))?),
+        None if a.ssd && !m.quants.is_empty() => Some(ssd_quant(&m)),
         None => None,
     };
     let ctx_arg = a.ctx.as_deref().map(parse_ctx).transpose().map_err(|e| anyhow::anyhow!(e))?;
@@ -515,14 +540,19 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
             if m.stretch.is_none() { " (its manifest declares no stretch)" } else { " with its stretch" });
     }
     let given = |names: &[&str]| a.extra.iter().any(|x| names.contains(&x.as_str()) || names.iter().any(|n| x.starts_with(&format!("{n}="))));
-    // a cache type after `--` wins over --kv
-    let extra_kv = a.extra.iter().enumerate().find_map(|(i, x)| match x.as_str() {
-        "-ctk" | "--cache-type-k" => a.extra.get(i + 1).cloned(),
-        _ => x.strip_prefix("--cache-type-k=").map(String::from),
+    // a cache type after `--` wins over --kv (V follows K unless it is given too)
+    let extra_type = |short: &str, long: &str| a.extra.iter().enumerate().find_map(|(i, x)| match x.as_str() {
+        s if s == short || s == long => a.extra.get(i + 1).cloned(),
+        _ => x.strip_prefix(&format!("{long}=")).map(String::from),
     });
+    let extra_kv = match (extra_type("-ctk", "--cache-type-k"), extra_type("-ctv", "--cache-type-v")) {
+        (Some(k), Some(v)) if k != v => Some(format!("{k}:{v}")),
+        (Some(k), _) => Some(k),
+        (None, v) => v,
+    };
     let kv_user = extra_kv.clone().or(a.kv.clone());
     let fit = plan_fit(&m, &h, want_ctx, fixed, kv_user.as_deref());
-    let (q, ctx, kv) = (fit.quant.clone(), fit.ctx, fit.kv);
+    let (q, ctx, kv, kv_in_ram) = (fit.quant.clone(), fit.ctx, fit.kv, fit.host);
     if let Some(n) = &fit.note {
         eprintln!("terrabeam: {n}");
     }
@@ -542,6 +572,12 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
     });
     // the engine: forced, or the fastest that can run this model here
     let forced = a.engine.as_deref().filter(|e| *e != "auto").and_then(engine::Engine::parse);
+    // another runtime: a preset (--engine mlx, koboldcpp, ...) or a command line (--engine-cmd)
+    let rt = a.engine.as_deref().and_then(runtime::preset);
+    let custom = a.engine_cmd.is_some() || forced == Some(engine::Engine::Custom);
+    if custom && rt.is_none() && a.engine_cmd.is_none() {
+        bail!("--engine custom needs --engine-cmd \"<command line>\"");
+    }
     let env = engine::Env::detect(&home);
     let ctx_hf = want_ctx.map(|x| x as u64).unwrap_or((m.context as u64).min(131_072));
     let weights_of = |e: engine::Engine| -> String {
@@ -585,11 +621,19 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
                 };
                 println!("  {tag:<3} {:<10} {:<5} {}{how}", x.engine.name(), if x.ok { "runs" } else { "no" }, x.why);
             }
+            println!("other runtimes (--engine <name>; any other: --engine-cmd \"<command line>\"):");
+            for l in runtime::describe(&home) {
+                println!("  -   {l}");
+            }
         }
         return Ok(());
     }
-    let chosen = engine::choose(&cands, forced).map_err(|e| anyhow::anyhow!(e))?;
-    let why = cands.iter().find(|c| c.engine == chosen).map(|c| format!("{}{}", c.why, if c.measured { format!(", measured {:.0} tok/s", c.score) } else { String::new() })).unwrap_or_default();
+    let chosen = if custom { engine::Engine::Custom } else { engine::choose(&cands, forced).map_err(|e| anyhow::anyhow!(e))? };
+    let why = match (custom, rt) {
+        (true, Some(r)) if a.engine_cmd.is_none() => format!("{}: {}", r.name, r.about),
+        (true, _) => format!("--engine-cmd {}", a.engine_cmd.as_deref().unwrap_or_default()),
+        _ => cands.iter().find(|c| c.engine == chosen).map(|c| format!("{}{}", c.why, if c.measured { format!(", measured {:.0} tok/s", c.score) } else { String::new() })).unwrap_or_default(),
+    };
     eprintln!("terrabeam: engine {} ({why}){}", chosen.name(), if forced.is_some() { ", as asked" } else { "" });
     if a.dry_run {
         println!(
@@ -639,7 +683,77 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
     let iport = free_port()?;
     let logf = home.join("logs");
     std::fs::create_dir_all(&logf)?;
-    let (mut child, label, server_log) = if chosen == engine::Engine::XeServe {
+    // another runtime: a command run once it answers (e.g. Ollama's import), its environment, the model name it expects
+    // the disk tier for conversation caches (llama.cpp only)
+    let kv_dir = (a.kv_disk && matches!(chosen, engine::Engine::LlamaCpp | engine::Engine::Vulkan))
+        .then(|| crate::kvdisk::dir_for(&home, &m.name, &q.name, kv.as_deref().unwrap_or("f16"), ctx as u64));
+    if a.kv_disk && kv_dir.is_none() {
+        eprintln!("terrabeam: --kv-disk is a llama.cpp feature; {} keeps its caches itself", chosen.name());
+    }
+    if let Some(d) = &kv_dir {
+        std::fs::create_dir_all(d).with_context(|| format!("create {}", d.display()))?; // llama-server checks it at start
+    }
+    let mut rt_after: Option<Vec<String>> = None;
+    let mut rt_env: Vec<(String, String)> = vec![];
+    let mut rt_served: Option<String> = None;
+    let (mut child, label, server_log) = if chosen == engine::Engine::Custom {
+        let name = rt.map(|r| r.name).unwrap_or("custom");
+        let line = a.engine_cmd.clone().or(rt.map(|r| r.cmd.to_string())).context("no command line")?;
+        let after = rt.and_then(|r| r.after);
+        let (gg, need_hf) = runtime::needs(&line);
+        let gg = gg || after.is_some_and(|x| x.contains("{modelfile}"));
+        let model = if gg { Some(files.get(&q, &c).await?) } else { None };
+        let hf = match need_hf {
+            true => Some(a.hf_repo.clone().or_else(|| m.engines.get(name).or_else(|| m.engines.get("hf")).map(|s| s.repo.clone()))
+                .with_context(|| format!("{name} runs Hugging Face weights and {} names none: --hf-repo <repo or folder>", m.name))?),
+            false => None,
+        };
+        // a GGUF runtime gets the context that fits with a plain f16 cache (the TurboQuant caches are llama.cpp's)
+        let rctx = if model.is_some() { plan_fit(&m, &h, want_ctx, Some(&q), Some("f16")).ctx as u64 } else { ctx_hf };
+        let mut vars = runtime::Vars { model, hf, port: iport, ctx: rctx, name: m.name.clone(), modelfile: None };
+        let fill = |s: &str, v: &runtime::Vars, served: Option<&str>| runtime::fill(s, v, served).map_err(|e| anyhow::anyhow!("{name}: {e}"));
+        rt_served = match a.engine_model.clone().or(rt.and_then(|r| r.served).map(String::from)) {
+            Some(t) => Some(fill(&t, &vars, None)?),
+            None => None,
+        };
+        if let (Some(_), Some(gguf)) = (after.filter(|x| x.contains("{modelfile}")), vars.model.as_ref()) {
+            let p = home.join("runtimes").join(format!("{}.Modelfile", rt_served.as_deref().unwrap_or(name)));
+            std::fs::create_dir_all(home.join("runtimes"))?;
+            std::fs::write(&p, format!("FROM {}\nPARAMETER num_ctx {rctx}\n", gguf.display()))?;
+            vars.modelfile = Some(p);
+        }
+        let w = runtime::words(&line, &vars, rt_served.as_deref()).map_err(|e| anyhow::anyhow!("{name} command line: {e}"))?;
+        let (env0, mut w) = runtime::split_env(w).map_err(|e| anyhow::anyhow!("{name} command line: {e}"))?;
+        w.extend(a.extra.iter().cloned());
+        for (k, v) in rt.map(|r| r.env).unwrap_or(&[]) {
+            rt_env.push((k.to_string(), fill(v, &vars, rt_served.as_deref())?));
+        }
+        rt_env.extend(env0);
+        if let Some(x) = after {
+            rt_after = Some(runtime::words(x, &vars, rt_served.as_deref()).map_err(|e| anyhow::anyhow!("{name}: {e}"))?);
+        }
+        let prog = runtime::which(&home, name, &w[0]).unwrap_or_else(|| PathBuf::from(&w[0]));
+        let lp = logf.join(format!("{name}.log"));
+        let log = std::fs::File::create(&lp)?;
+        let start = |via_sh: bool| -> std::io::Result<tokio::process::Child> {
+            let mut cmd = if via_sh { tokio::process::Command::new("sh") } else { tokio::process::Command::new(&prog) };
+            if via_sh {
+                cmd.arg(&prog);
+            }
+            cmd.args(&w[1..]).envs(rt_env.iter().cloned()).stdout(log.try_clone()?).stderr(log.try_clone()?).kill_on_drop(true);
+            engine::own_group(&mut cmd);
+            cmd.spawn()
+        };
+        // a program the kernel cannot execute itself (ENOEXEC: e.g. llamafile's Actually Portable Executables) runs through
+        // sh, as a shell would run it
+        let child = match start(false) {
+            Err(e) if cfg!(unix) && e.raw_os_error() == Some(8) => start(true),
+            r => r,
+        }
+        .with_context(|| format!("start {name} ({}): install it, or give its command line with --engine-cmd", prog.display()))?;
+        eprintln!("terrabeam: starting {name}: {} {}, log {}", prog.display(), w[1..].join(" "), lp.display());
+        (child, format!("{} ({name})", m.name), lp)
+    } else if chosen == engine::Engine::XeServe {
         let es = engine::hf_spec(&m, chosen, a.hf_repo.as_deref()).context("no XeBit weights for xe-serve")?;
         let x = env.xe.as_ref().context("xe-serve not installed")?;
         let tp = cands.iter().find(|x| x.engine == chosen).map(|x| x.tp).unwrap_or(1);
@@ -663,10 +777,13 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
             Some(s) => {
                 let cfg = hf_config(&c, &es.repo, es.revision.as_deref().unwrap_or("main")).await
                     .with_context(|| format!("{ctx_hf} tokens need the {} stretch, which needs {}'s config.json", s.method, es.repo))?;
-                Some(engine::stretch_overrides(&cfg, s))
+                Some(engine::stretch_overrides(&cfg, &s))
             }
             None => None,
         };
+        if let Some(kv) = kv_user.as_deref().filter(|k| crate::kvcache::is_turbo(k)) {
+            bail!("the {kv} KV cache is a llama.cpp cache type; {} has no TurboQuant caches (run with --engine llama.cpp)", chosen.name());
+        }
         let (prog, args) = engine::python_server(chosen, &inst.python, &es, &m.name, iport, ctx_hf, tp, kv_user.as_deref(), &names, stretch.as_ref(), &a.extra);
         let lp = logf.join(format!("{}.log", chosen.name()));
         let log = std::fs::File::create(&lp)?;
@@ -682,7 +799,10 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
         // the Vulkan build on a machine whose native build is another one
         let hv = if chosen == engine::Engine::Vulkan { hw::Hw { accel: hw::Accel::Vulkan, ..h.clone() } } else { h.clone() };
         let gguf = files.get(&q, &c).await?;
-        let gpu = matches!(h.accel, hw::Accel::Cuda { .. } | hw::Accel::Metal | hw::Accel::Vulkan);
+        let gpu = matches!(h.accel, hw::Accel::Cuda { .. } | hw::Accel::Metal | hw::Accel::Vulkan | hw::Accel::Adreno);
+        if let Some(n) = past_ram_note(&h, &q, &gguf, a.ssd, &a.extra) {
+            eprintln!("terrabeam: {n}");
+        }
         let mtp = match (&m.mtp, gpu && !a.no_mtp) {
             (Some(d), true) => Some((files.get_file(&d.file, Some(d.bytes), d.sha256.as_deref(), &c).await?, d.n_max)),
             _ => None,
@@ -706,6 +826,29 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
                 ensure_llama(&c, &home, &hv, &repo, &tag).await?
             }
         };
+        // K/V mean centering for a quantized cache, from the manifest's means file (a user-set LLAMA_KV_MEANS wins)
+        let kv_means = match &m.kv_means {
+            Some(x) if kv.as_deref().is_some_and(crate::kvcache::is_quantized) && std::env::var_os("LLAMA_KV_MEANS").is_none() => {
+                Some((files.get_file(&x.file, Some(x.bytes), x.sha256.as_deref(), &c).await?, x.which.clone().unwrap_or_else(|| "v".into())))
+            }
+            _ => None,
+        };
+        // grouped TurboQuant caches store K/V in the model's calibrated bases (a user-set LLAMA_KV_BASIS wins)
+        let kv_basis = match (&m.kv_basis, kv.as_deref()) {
+            (_, Some(k)) if !crate::kvcache::is_grouped(k) || std::env::var_os("LLAMA_KV_BASIS").is_some() => None,
+            (Some(x), Some(_)) => Some(files.get_file(&x.file, Some(x.bytes), x.sha256.as_deref(), &c).await?),
+            (None, Some(k)) => bail!("the {k} KV cache needs the model's K/V bases, and {} lists none (kv_basis in tablinum.json, \
+                                      or set LLAMA_KV_BASIS); use tbq1_0 / tbq2_0 instead", m.name),
+            (_, None) => None,
+        };
+        if let Some(kv) = kv.as_deref().filter(|k| crate::kvcache::is_turbo(k)) {
+            let help = std::process::Command::new(&server).arg("--help").output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+            let need = if crate::kvcache::is_grouped(kv) { "tbqg" } else { "tbq" };
+            if !help.contains(need) {
+                bail!("the {kv} KV cache needs a llama.cpp build with {} caches; {} has none (pass --llama-server, or set \
+                       llama_repo in tablinum.json)", if need == "tbqg" { "grouped TurboQuant" } else { "TurboQuant" }, server.display());
+            }
+        }
         let mut args: Vec<String> = vec![
             "-m".into(), gguf.to_string_lossy().into(), "--jinja".into(), "-c".into(), ctx.to_string(),
             "--host".into(), "127.0.0.1".into(), "--port".into(), iport.to_string(), "--no-webui".into(), "--alias".into(), m.name.clone(),
@@ -731,21 +874,40 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
             args.extend(["--mmproj".into(), p.to_string_lossy().into()]);
         }
         if let Some(kv) = kv.as_deref().filter(|_| extra_kv.is_none()) {
-            args.extend(["-ctk".into(), kv.into(), "-ctv".into(), kv.into()]);
+            args.extend(crate::kvcache::server_args(kv));
             if !given(&["-fa", "--flash-attn"]) {
                 args.extend(["-fa".into(), "on".into()]); // a quantized V cache needs flash attention
             }
         }
         args.extend(long_ctx_args(ctx, h.ram_mib, &a.extra));
+        if let Some(d) = &kv_dir {
+            args.extend(["--slot-save-path".into(), d.to_string_lossy().into()]);
+            if ctx <= 262_144 && !given(&["-np", "--parallel"]) {
+                args.extend(["-np".into(), "1".into()]); // the saved cache is slot 0's
+            }
+        }
         if let Some(s) = m.stretch_at(ctx as u64).filter(|_| !given(&["--rope-scaling"])) {
-            args.extend(llama_stretch_args(s));
+            args.extend(llama_stretch_args(&s));
         }
         args.extend(a.extra.iter().cloned());
         let log = std::fs::File::create(logf.join("llama-server.log"))?;
         let bindir = server.parent().unwrap_or(Path::new(".")).to_path_buf();
         let mut cmd = tokio::process::Command::new(&server);
         cmd.args(&args).stdout(log.try_clone()?).stderr(log).kill_on_drop(true);
-        if h.os == "linux" {
+        if let Some((f, which)) = &kv_means {
+            cmd.env("LLAMA_KV_MEANS", f).env("LLAMA_KV_MEANS_WHICH", which);
+            eprintln!("terrabeam: {} cache centered on the model's {which} means ({})", kv.as_deref().unwrap_or("f16"), f.display());
+        }
+        if let Some(f) = &kv_basis {
+            cmd.env("LLAMA_KV_BASIS", f);
+            eprintln!("terrabeam: {} cache in the model's calibrated K/V bases ({})", kv.as_deref().unwrap_or("f16"), f.display());
+        }
+        if let Some(kh) = m.kv_host.as_ref().filter(|_| kv_in_ram) {
+            cmd.envs(&kh.env);
+            eprintln!("terrabeam: KV cache in system RAM, read in place by the GPU ({})",
+                kh.env.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" "));
+        }
+        if matches!(h.os, "linux" | "android") {
             let lp = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
             cmd.env("LD_LIBRARY_PATH", format!("{}{}{lp}", bindir.display(), if lp.is_empty() { "" } else { ":" }));
         }
@@ -760,18 +922,32 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
     let upstream = format!("http://127.0.0.1:{iport}");
     let t0 = Instant::now();
     // a Python engine downloads its weights on the first run: allow longer
-    let limit = if chosen.is_hf() { 3 * 3600 } else { 1800 };
+    let limit = if chosen.is_hf() || chosen == engine::Engine::Custom { 3 * 3600 } else { 1800 };
     loop {
         if let Some(st) = child.try_wait()? {
             bail!("{} exited ({st}) while loading; see {}", chosen.name(), server_log.display());
         }
-        if c.get(format!("{upstream}/health")).timeout(Duration::from_secs(2)).send().await.map(|r| r.status().is_success()).unwrap_or(false) {
+        let up = match chosen {
+            engine::Engine::Custom => runtime::ready(&c, &upstream).await,
+            _ => c.get(format!("{upstream}/health")).timeout(Duration::from_secs(2)).send().await.map(|r| r.status().is_success()).unwrap_or(false),
+        };
+        if up {
             break;
         }
         if t0.elapsed() > Duration::from_secs(limit) {
             bail!("{} did not become ready in {} min; see {}", chosen.name(), limit / 60, server_log.display());
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    if let Some(w) = &rt_after {
+        eprintln!("terrabeam: {}", w.join(" "));
+        let log = std::fs::OpenOptions::new().append(true).open(&server_log)?;
+        let st = tokio::process::Command::new(&w[0]).args(&w[1..]).envs(rt_env.iter().cloned()).stdout(log.try_clone()?).stderr(log).status().await
+            .with_context(|| format!("run {}", w[0]))?;
+        if !st.success() {
+            engine::stop_group(&mut child).await;
+            bail!("{} failed ({st}); see {}", w.join(" "), server_log.display());
+        }
     }
     let mem = Arc::new(memory::Memory::open(&home, a.lib.memory));
     let spec = adapter_harness.as_ref().or(m.harness.as_ref());
@@ -781,8 +957,16 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
     if chosen.is_hf() {
         px.served = Some(m.name.clone());
     }
+    if rt_served.is_some() {
+        px.served = rt_served.clone();
+    }
+    if let Some(d) = &kv_dir {
+        let kd = crate::kvdisk::KvDisk::new(d.clone(), a.kv_disk_min, a.kv_disk_gb << 30)?;
+        eprintln!("terrabeam: kv-disk: conversations from {} tokens kept in {} (up to {} GB)", a.kv_disk_min, d.display(), a.kv_disk_gb);
+        px.kvdisk = Some(Arc::new(kd));
+    }
     let res = serve_px(Arc::new(px), &a.host, a.port, Some(&mut child)).await;
-    if chosen.is_hf() {
+    if chosen.is_hf() || chosen == engine::Engine::Custom {
         engine::stop_group(&mut child).await;
     }
     child.kill().await.ok(); // also on SIGTERM: a stopped runner must not leave its llama-server behind
@@ -843,6 +1027,38 @@ async fn fetch_hf_snapshot(c: &reqwest::Client, home: &Path, repo: &str, revisio
         fetch::download(c, &fetch::hf_url(repo, false, revision, &f.path), &dest, Some(f.size), None).await?;
     }
     Ok(dir)
+}
+
+/// The quant `--ssd` runs when none is given: Q4_K_M (the usual quality / speed point), else the best automatic one.
+fn ssd_quant(m: &Manifest) -> &Quant {
+    m.quants.iter().find(|q| q.name.ends_with("Q4_K_M")).or_else(|| m.quants.iter().find(|q| q.auto)).unwrap_or(&m.quants[0])
+}
+
+/// When the model's part outside VRAM is larger than the RAM available: llama.cpp maps the file and the page cache holds what
+/// fits, the rest is read from the disk as it runs. Says how much, from which disk, and what to expect; None when it fits.
+fn past_ram_note(h: &hw::Hw, q: &Quant, gguf: &Path, ssd: bool, extra: &[String]) -> Option<String> {
+    let gb = |b: u64| b as f64 / 1e9;
+    let on_gpu = if h.gpus.is_empty() || h.unified() { 0 } else { (h.vram_free_mib() * 1024 * 1024).min(q.gpu_bytes()) };
+    let in_ram = q.bytes.saturating_sub(on_gpu);
+    let avail = (if h.ram_avail_mib > 0 { h.ram_avail_mib } else { h.ram_mib }) * 1024 * 1024 * 9 / 10;
+    if in_ram <= avail {
+        return None;
+    }
+    let (disk, dev) = hw::disk_of(gguf);
+    let mut n = format!("{} needs {:.1} GB outside VRAM and {:.1} GB of RAM is free: llama.cpp reads the other {:.1} GB from the {}{} as it runs",
+        q.name, gb(in_ram), gb(avail), gb(in_ram - avail), disk.name(), if dev.is_empty() { String::new() } else { format!(" ({dev})") });
+    n.push_str(match disk {
+        hw::Disk::Hdd => "; a hard disk is far too slow for this (well under 1 token/s): put the model on an SSD (TERRABEAM_HOME)",
+        hw::Disk::Pmem | hw::Disk::Nvme => "; slower than RAM, workable for MoE models (only the active experts are read per token)",
+        _ => "; slower than RAM (MoE models fare best)",
+    });
+    if !ssd {
+        n.push_str("; --ssd chooses this on purpose");
+    }
+    if extra.iter().any(|x| x == "--mlock" || x == "--no-mmap" || x == "-dio" || x == "--direct-io") {
+        n.push_str("; --mlock / --no-mmap / --direct-io load the whole file into memory: drop them to stream from the disk");
+    }
+    Some(n)
 }
 
 /// `-ot` value that keeps the manifest's host tensors in system RAM ("pat1=CPU,pat2=CPU"); None when there are none.
@@ -977,6 +1193,10 @@ fn generic_manifest(name: &str, quants: Vec<Quant>) -> Manifest {
         adapters: vec![],
         host_tensors: vec![],
         mmproj: None,
+        kv_means: None,
+        kv_basis: None,
+        kv_auto: vec![],
+        kv_host: None,
     }
 }
 
@@ -1031,6 +1251,8 @@ pub struct Fit<'a> {
     pub ctx: u32,
     pub kv: Option<String>,
     pub note: Option<String>,
+    /// the KV cache in system RAM (manifest kv_host)
+    pub host: bool,
 }
 
 const NATIVE_CTX: u32 = 131_072;
@@ -1060,27 +1282,30 @@ pub fn plan_fit<'a>(m: &'a Manifest, h: &hw::Hw, want: Option<u32>, fixed: Optio
         _ => m.unstretched(),
     };
     let base = |ctx: u32, note: Option<String>| Fit {
-        quant: fixed.unwrap_or_else(|| pick_quant(m, h)), ctx, kv: kv_user.map(String::from), note,
+        quant: fixed.unwrap_or_else(|| pick_quant(m, h)), ctx, kv: kv_user.map(String::from), note, host: false,
     };
     let (budget, what) = budget_mib(h);
     // per token of context: the KV cache etc. (split across the GPUs) plus, on every GPU after the first, its own copy of the
     // per-GPU work buffers
     let extra_gpus = h.gpus.len().saturating_sub(1) as u64;
     let per_gpu = m.ctx_bytes_per_token_per_gpu.unwrap_or(0);
-    let per = |kv: &str| m.ctx_bytes_per_token.get(kv).or_else(|| m.ctx_bytes_per_token.get("q8_0")).map(|p| p + extra_gpus * per_gpu);
+    let per = |kv: &str| crate::kvcache::bytes_per_token(&m.ctx_bytes_per_token, kv).map(|p| p + extra_gpus * per_gpu);
     if m.ctx_bytes_per_token.get("f16").is_none() || budget == 0 {
         return base(want.unwrap_or(m.context), None);
     }
     let mib = |b: u64| b / (1024 * 1024);
+    // the user's cache type, else the manifest's candidates best first (f16, q8_0 by default)
     let kvs: Vec<String> = match kv_user {
         Some(k) => vec![k.to_string()],
+        None if !m.kv_auto.is_empty() => m.kv_auto.iter().filter(|k| crate::kvcache::parse(k).is_ok()).cloned().collect(),
         None => vec!["f16".into(), "q8_0".into()],
     };
     let lite = |q: &Quant| q.name.contains("LB");
     // what goes to the device: on a GPU machine the manifest's host tensors stay in system RAM, and the vision projector
-    // (loaded by default) takes its size on the GPU too
+    // (loaded by default) takes its size on the GPU too; a GPU that shares system memory (Apple, GB10, Jetson, Snapdragon)
+    // holds the whole file in the same pool
     let vision = if h.gpus.is_empty() { 0 } else { m.mmproj.as_ref().map(|v| v.bytes).unwrap_or(0) };
-    let dev = |q: &Quant| (if h.gpus.is_empty() { q.bytes } else { q.gpu_bytes() }) + vision;
+    let dev = |q: &Quant| (if h.gpus.is_empty() || h.unified() { q.bytes } else { q.gpu_bytes() }) + vision;
     let (tier1, tier2): (Vec<&Quant>, Vec<&Quant>) = match fixed {
         Some(q) => (vec![q], vec![]),
         None => m.quants.iter().filter(|q| q.auto).partition(|q| !lite(q)),
@@ -1092,16 +1317,35 @@ pub fn plan_fit<'a>(m: &'a Manifest, h: &hw::Hw, want: Option<u32>, fixed: Optio
         ((t / CTX_STEP) * CTX_STEP).min(maxc as u64) as u32
     };
     let used = |q: &Quant, ctx: u32, kv: &str| (mib(dev(q)) + mib(per(kv).unwrap_or(0) * ctx as u64)) as f64 / 1024.0;
-    let how = "change with --ctx 2M|3M|max, --quant <name>, --kv f16|q8_0 (add --save to keep them)";
+    // with the manifest's kv_host the cache may live in system RAM instead: the GPU keeps kv_host.gpu_bytes_per_token of each
+    // token next to the model, RAM the cache (ctx_bytes_per_token) next to the model's host tensors
+    let kv_host = m.kv_host.as_ref().filter(|_| !h.gpus.is_empty() && !h.unified());
+    let ram_budget = {
+        let avail = if h.ram_avail_mib > 0 { h.ram_avail_mib } else { h.ram_mib };
+        (avail * 80 / 100).saturating_sub(2048)
+    };
+    let per_ram = |kv: &str| crate::kvcache::bytes_per_token(&m.ctx_bytes_per_token, kv);
+    let cap_host = |q: &Quant, kv: &str| -> u32 {
+        let Some(kh) = kv_host else { return 0 };
+        let t_gpu = budget.saturating_sub(mib(dev(q))) * 1024 * 1024 / kh.gpu_bytes_per_token.max(1);
+        let t_ram = ram_budget.saturating_sub(mib(q.host_bytes)) * 1024 * 1024 / per_ram(kv).unwrap_or(u64::MAX).max(1);
+        ((t_gpu.min(t_ram) / CTX_STEP) * CTX_STEP).min(maxc as u64) as u32
+    };
+    let cap_in = |q: &Quant, kv: &str, host: bool| if host { cap_host(q, kv) } else { cap(q, kv) };
+    let modes: &[bool] = if kv_host.is_some() { &[false, true] } else { &[false] };
+    let how = "change with --ctx 2M|3M|max, --quant <name>, --kv f16|q8_0|q4_0|tbq4_0|tbq2_0|tbqg1_0:tbq1_0 (add --save to keep them)";
+    // (quant, cache type, context, cache in RAM): on equal contexts the better quant, then the better cache, then VRAM
     let chosen = match want {
         None => {
-            let best = |qs: &[&'a Quant]| -> Option<(&'a Quant, String, u32)> {
-                let mut b: Option<(&'a Quant, String, u32)> = None;
+            let best = |qs: &[&'a Quant]| -> Option<(&'a Quant, String, u32, bool)> {
+                let mut b: Option<(&'a Quant, String, u32, bool)> = None;
                 for &q in qs {
                     for kv in &kvs {
-                        let c = cap(q, kv);
-                        if b.as_ref().is_none_or(|x| c > x.2) {
-                            b = Some((q, kv.clone(), c));
+                        for &host in modes {
+                            let c = cap_in(q, kv, host);
+                            if b.as_ref().is_none_or(|x| c > x.2) {
+                                b = Some((q, kv.clone(), c, host));
+                            }
                         }
                     }
                 }
@@ -1113,11 +1357,21 @@ pub fn plan_fit<'a>(m: &'a Manifest, h: &hw::Hw, want: Option<u32>, fixed: Optio
             }
             .filter(|b| b.2 >= 16_384)
         }
-        Some(n) => tier1.iter().chain(tier2.iter()).find_map(|&q| kvs.iter().find(|kv| cap(q, kv) >= n).map(|kv| (q, kv.clone(), n))),
+        // the best quant that fits, with the best cache type that fits it, in VRAM before RAM
+        Some(n) => tier1.iter().chain(tier2.iter()).find_map(|&q| {
+            kvs.iter().find_map(|kv| modes.iter().find(|&&host| cap_in(q, kv, host) >= n).map(|&host| (q, kv.clone(), n, host)))
+        }),
     };
     match chosen {
-        Some((q, kv, ctx)) => {
-            let mut note = format!("fitted to {what}: {} with {ctx} tokens of context, {kv} KV cache (~{:.1} GB)", q.name, used(q, ctx, &kv));
+        Some((q, kv, ctx, host)) => {
+            let mut note = if host {
+                let kh = kv_host.expect("host mode needs kv_host");
+                format!("fitted to {what}: {} with {ctx} tokens of context, {kv} KV cache in system RAM (~{:.1} GB RAM, ~{:.1} GB on the GPU)",
+                    q.name, (per_ram(&kv).unwrap_or(0) * ctx as u64) as f64 / (1u64 << 30) as f64,
+                    (mib(dev(q)) + mib(kh.gpu_bytes_per_token * ctx as u64)) as f64 / 1024.0)
+            } else {
+                format!("fitted to {what}: {} with {ctx} tokens of context, {kv} KV cache (~{:.1} GB)", q.name, used(q, ctx, &kv))
+            };
             if q.host_bytes > 0 && !h.gpus.is_empty() {
                 note.push_str(&format!(" + {:.1} GB in system RAM ({})", q.host_bytes as f64 / 1e9, m.host_tensors.join(", ")));
             }
@@ -1129,7 +1383,7 @@ pub fn plan_fit<'a>(m: &'a Manifest, h: &hw::Hw, want: Option<u32>, fixed: Optio
                     m.stretch.as_ref().map(|s| format!(" ({} x{} past {})", s.method, s.factor, s.native)).unwrap_or_default()));
             }
             note.push_str(&format!("; {how}"));
-            Fit { quant: q, ctx, kv: (kv != "f16" || kv_user.is_some()).then_some(kv), note: Some(note) }
+            Fit { quant: q, ctx, kv: (kv != "f16" || kv_user.is_some()).then_some(kv), note: Some(note), host }
         }
         None => {
             let n = want.unwrap_or(NATIVE_CTX.min(maxc));
@@ -1525,6 +1779,72 @@ mod fit_tests {
         .unwrap()
     }
 
+    // MB3-like: 1M native, YaRN to 10M, low-bit caches, a QSA model whose cache can live in RAM
+    fn mb3(host: bool) -> Manifest {
+        let mut m: Manifest = serde_json::from_value(serde_json::json!({
+            "schema": 2, "name": "mb3", "llama_cpp": "x", "context": 1_048_576, "max_context": 10_485_760,
+            "stretch": {"method": "yarn", "factor": 10.0, "native": 1_048_576},
+            "ctx_bytes_per_token": {"f16": 24000}, "kv_auto": ["tbq4_0", "tbq2_0", "tbq1_0"],
+            "quants": [{"name": "LB-IQ1_S", "file": "x.gguf", "bytes": 19_500_000_000u64, "host_bytes": 11_000_000_000u64, "auto": true}]
+        }))
+        .unwrap();
+        if host {
+            m.kv_host = Some(crate::manifest::KvHost {
+                gpu_bytes_per_token: 200,
+                env: [("LLAMA_KV_HOST".to_string(), "1".to_string()), ("LLAMA_QSA_IDX_HOST".to_string(), "1".to_string())].into_iter().collect(),
+            });
+        }
+        m
+    }
+
+    #[test]
+    fn says_when_the_weights_stream_from_disk() {
+        let q = |gb: u64| Quant { name: "Q4_K_M".into(), file: "m.gguf".into(), bytes: gb << 30, sha256: None, auto: true, host_bytes: 0 };
+        let cpu = hw::Hw { os: "linux", arch: "aarch64", accel: hw::Accel::Cpu, gpus: vec![], ram_mib: 16 * 1024, gpu_free_mib: vec![], ram_avail_mib: 12 * 1024 };
+        assert!(past_ram_note(&cpu, &q(8), Path::new("/nonexistent/m.gguf"), false, &[]).is_none(), "8 GB fits 12 GB free");
+        let n = past_ram_note(&cpu, &q(40), Path::new("/nonexistent/m.gguf"), false, &["--mlock".into()]).unwrap();
+        assert!(n.contains("40.0 GB") || n.contains("42.9 GB"), "{n}");
+        assert!(n.contains("--ssd chooses this") && n.contains("drop them"), "{n}");
+        // on a 12 GB GPU, 20 GB of weights leave ~8 GB for RAM: fits 12 GB free
+        let gpu = hw::Hw { accel: hw::Accel::Cuda { cuda: (13, 0) }, gpus: vec![("NVIDIA RTX A2000 12GB".into(), 12282)], gpu_free_mib: vec![12000], ..cpu.clone() };
+        assert!(past_ram_note(&gpu, &q(20), Path::new("/x"), true, &[]).is_none());
+        assert!(past_ram_note(&gpu, &q(30), Path::new("/x"), true, &[]).is_some_and(|n| !n.contains("--ssd chooses")));
+        let m = Manifest { quants: vec![Quant { name: "Q8_0".into(), ..q(8) }, Quant { name: "UD-Q4_K_M".into(), ..q(5) }], ..mb3(false) };
+        assert_eq!(ssd_quant(&m).name, "UD-Q4_K_M");
+    }
+
+    #[test]
+    fn the_cache_moves_to_ram_when_vram_is_short() {
+        let (m, plain) = (mb3(true), mb3(false));
+        // 12 GB: 10M asked for fits only with the cache in RAM, and then with the best cache type (tbq4_0, ~62 GB of RAM)
+        let f = plan_fit(&m, &gpu(12), Some(10_485_760), None, None);
+        assert_eq!((f.ctx, f.kv.as_deref(), f.host), (10_485_760, Some("tbq4_0"), true));
+        assert!(f.note.unwrap().contains("in system RAM"));
+        assert!(!plan_fit(&plain, &gpu(12), Some(10_485_760), None, None).note.unwrap().contains("fitted"));
+        // fitting freely: the native 1M fits in VRAM only with the 1-bit cache, in RAM with the best one
+        let f = plan_fit(&m, &gpu(12), None, None, None);
+        assert_eq!((f.ctx, f.kv.as_deref(), f.host), (1_048_576, Some("tbq4_0"), true));
+        let f = plan_fit(&plain, &gpu(12), None, None, None);
+        assert_eq!((f.ctx, f.kv.as_deref(), f.host), (1_048_576, Some("tbq1_0"), false));
+        // what fits in VRAM stays there
+        let f = plan_fit(&m, &gpu(48), Some(262_144), None, None);
+        assert_eq!((f.ctx, f.kv.as_deref(), f.host), (262_144, Some("tbq4_0"), false));
+        // no GPU: no host mode
+        let cpu = hw::Hw { os: "linux", arch: "x86_64", accel: hw::Accel::Cpu, gpus: vec![], ram_mib: 256 * 1024, gpu_free_mib: vec![], ram_avail_mib: 0 };
+        assert!(!plan_fit(&m, &cpu, Some(1_048_576), None, None).host);
+        // DGX Spark (GB10, 128 GB shared): one pool, so never the RAM tier, and the whole file (host tensors too) counts:
+        // ~94 GB of budget - 19.5 GB of model holds 10M with the 4-bit cache (~6.2 KB/token); with 40 GB free only tbq2 does
+        let spark = hw::Hw { os: "linux", arch: "aarch64", accel: hw::Accel::Cuda { cuda: (13, 0) }, gpus: vec![("NVIDIA GB10 (unified)".into(), 111_411)],
+            ram_mib: 131_072, gpu_free_mib: vec![102_000], ram_avail_mib: 120_000 };
+        let f = plan_fit(&m, &spark, Some(10_485_760), None, None);
+        assert_eq!((f.ctx, f.kv.as_deref(), f.host), (10_485_760, Some("tbq4_0"), false));
+        let busy = hw::Hw { gpu_free_mib: vec![60_000], ..spark.clone() };
+        let f = plan_fit(&m, &busy, Some(10_485_760), None, None);
+        assert_eq!((f.kv.as_deref(), f.host), (Some("tbq2_0"), false));
+        let f = plan_fit(&m, &spark, None, None, None);
+        assert!(!f.host && f.ctx == 1_048_576, "{:?}", (f.ctx, f.host));
+    }
+
     #[test]
     fn host_tensors_stay_out_of_the_vram_budget() {
         let m = qwen4();
@@ -1556,6 +1876,9 @@ mod fit_tests {
         m.stretch = Some(crate::manifest::Stretch { method: "yarn".into(), factor: 3.0, native: 1_048_576 });
         assert_eq!((m.longest(), m.unstretched()), (3_145_728, 1_048_576));
         assert!(m.stretch_at(1_048_576).is_none() && m.stretch_at(1_048_577).is_some());
+        // the least whole factor that reaches the context, at most the manifest's
+        let f = |ctx: u64| m.stretch_at(ctx).map(|s| s.factor);
+        assert_eq!((f(1_048_577), f(2_097_152), f(2_097_153), f(3_145_728), f(9_000_000)), (Some(2.0), Some(2.0), Some(3.0), Some(3.0), Some(3.0)));
         let l40s = |n: usize| hw::Hw { os: "linux", arch: "x86_64", accel: hw::Accel::Cuda { cuda: (13, 0) }, gpus: vec![("NVIDIA L40S".into(), 46068); n],
             ram_mib: 1024 * 1024, gpu_free_mib: vec![45000; n], ram_avail_mib: 0 };
         // fitting freely on 4 x L40S stops at the native 1M even though more would fit
@@ -1575,6 +1898,33 @@ mod fit_tests {
         // without a stretch the manifest's max_context is the limit, as before
         m.stretch = None;
         assert_eq!(m.longest(), 1_048_576);
+    }
+
+    #[test]
+    fn low_bit_caches_from_the_manifest_fit_a_long_context() {
+        let mut m = qwen4();
+        m.context = 1_048_576;
+        m.max_context = Some(1_048_576);
+        m.stretch = Some(crate::manifest::Stretch { method: "yarn".into(), factor: 10.0, native: 1_048_576 });
+        m.ctx_bytes_per_token = [("f16", 30720u64), ("q8_0", 21504), ("tbq4_0", 6720), ("tbqg1_0:tbq1_0", 2840)]
+            .into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        let l40s = hw::Hw { os: "linux", arch: "x86_64", accel: hw::Accel::Cuda { cuda: (13, 0) }, gpus: vec![("NVIDIA L40S".into(), 46068)],
+            ram_mib: 1024 * 1024, gpu_free_mib: vec![45000], ram_avail_mib: 0 };
+        let iq1 = m.quant("LB-IQ1_S").cloned();
+        let iq1 = iq1.as_ref();
+        // without candidates the planner knows only f16 / q8_0: 10M does not fit one GPU
+        let f = plan_fit(&m, &l40s, Some(10_485_760), iq1, None);
+        assert!(f.note.unwrap().contains("do not fit"));
+        // with them the best cache that reaches 10M is chosen: tbq4_0 is too big, the 1-bit pair fits (~27 GB + 9.8 GB)
+        m.kv_auto = ["f16", "q8_0", "tbq4_0", "tbqg1_0:tbq1_0", "nonsense"].iter().map(|s| s.to_string()).collect();
+        let f = plan_fit(&m, &l40s, Some(10_485_760), iq1, None);
+        assert_eq!((f.ctx, f.kv.as_deref()), (10_485_760, Some("tbqg1_0:tbq1_0")));
+        // a shorter context keeps the better cache
+        let f = plan_fit(&m, &l40s, Some(4_194_304), iq1, None);
+        assert_eq!((f.ctx, f.kv.as_deref()), (4_194_304, Some("tbq4_0")));
+        // and the user's --kv still wins
+        let f = plan_fit(&m, &l40s, Some(1_048_576), iq1, Some("q8_0"));
+        assert_eq!(f.kv.as_deref(), Some("q8_0"));
     }
 
     #[test]

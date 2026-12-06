@@ -68,6 +68,45 @@ pub struct Manifest {
     /// vision projector for image input (`--mmproj`); `--no-vision` leaves it out
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mmproj: Option<FileSpec>,
+    /// per-layer K/V means for a quantized KV cache: a llama.cpp build with the mean hook (env LLAMA_KV_MEANS) subtracts them
+    /// before the cache and adds the V mean back to the attention output. Exact for attention, and the cache quantizes a
+    /// smaller signal (TurboQuant 2-3 bit caches: KLD -25..30%). Not used with an f16 cache; builds without the hook ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_means: Option<KvMeans>,
+    /// per-layer K/V bases for grouped TurboQuant caches (tbqg1_0, tbqg2_0): the cache stores each head vector in its
+    /// calibrated basis (env LLAMA_KV_BASIS of the mb3-lowkv llama.cpp). One file holds the records of every type and half.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_basis: Option<FileSpec>,
+    /// KV cache types the planner may choose when none is given, best first (default f16, q8_0). A model whose llama.cpp has
+    /// TurboQuant caches lists the low-bit ones it stays accurate with, so a longer context fits without --kv.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kv_auto: Vec<String>,
+    /// the KV cache in system RAM, read in place by the GPU: for models whose attention reads a few thousand cells per query
+    /// (MB3's QSA). When a context does not fit next to the model in VRAM, fitting may put the cache there; each token then
+    /// costs `ctx_bytes_per_token` in RAM and `kv_host.gpu_bytes_per_token` on the GPU (terrabeam 0.7.1)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_host: Option<KvHost>,
+}
+
+/// `kv_host` in tablinum.json
+#[derive(Clone, Debug, Deserialize, Serialize, Default, PartialEq)]
+pub struct KvHost {
+    /// what a token of context still takes on the GPU with the cache in RAM (MB3: the indexer's pooled-key mirror), bytes
+    pub gpu_bytes_per_token: u64,
+    /// the llama-server environment that moves the cache (MB3: LLAMA_KV_HOST=1, LLAMA_QSA_IDX_HOST=1)
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+/// `kv_means` in tablinum.json: the means file and the cache halves to center, "v" (default), "k" or "kv"
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct KvMeans {
+    pub file: String,
+    pub bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub which: Option<String>,
 }
 
 /// A file in the model repo with its size and, when known, its SHA-256.
@@ -148,7 +187,7 @@ pub struct HarnessSpec {
     /// the session ledger this model is served with (flags override each field)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ledger: Option<LedgerSpec>,
-    /// terrabeam's tools offered to the model: library, memory, conversation
+    /// terrabeam's tools offered to the model: library, memory, conversation, calc (exact arithmetic for low-bit quants)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<String>>,
     /// memory notes recalled per request
@@ -206,9 +245,13 @@ impl Manifest {
         let m = self.max_context.unwrap_or(self.context);
         self.stretch.as_ref().map(|s| s.native.min(m)).unwrap_or(m)
     }
-    /// the stretch to apply at `ctx` tokens (None at or below the native window)
-    pub fn stretch_at(&self, ctx: u64) -> Option<&Stretch> {
-        self.stretch.as_ref().filter(|s| ctx > s.native as u64)
+    /// the stretch to apply at `ctx` tokens (None at or below the native window), with the least whole factor that reaches
+    /// `ctx` (at most the manifest's): a 2M context on a 1M model with a x10 stretch runs at x2, interpolating no more than needed
+    pub fn stretch_at(&self, ctx: u64) -> Option<Stretch> {
+        self.stretch.as_ref().filter(|s| ctx > s.native as u64).map(|s| {
+            let need = (ctx as f64 / s.native as f64).ceil();
+            Stretch { factor: s.factor.min(need), ..s.clone() }
+        })
     }
 }
 
@@ -383,7 +426,15 @@ mod tests {
         let s1 = r#"{"schema":1,"name":"Moon-Beam-8B-A1B","llama_cpp":"b12078","quants":[{"name":"Q4_K_M","file":"a.gguf","bytes":123}]}"#;
         let m1: Manifest = serde_json::from_str(s1).unwrap();
         assert_eq!(m1.schema, 1);
-        assert!(m1.loop_cfg.is_none());
+        assert!(m1.loop_cfg.is_none() && m1.kv_means.is_none() && m1.kv_basis.is_none());
+
+        let km: Manifest = serde_json::from_str(r#"{"schema":2,"name":"x","kv_means":{"file":"kv_means.bin","bytes":82080}}"#).unwrap();
+        let km = km.kv_means.unwrap();
+        assert_eq!((km.file.as_str(), km.bytes, km.which), ("kv_means.bin", 82080, None));
+        let kb: Manifest = serde_json::from_str(r#"{"schema":2,"name":"x","kv_basis":{"file":"kv_basis.bin","bytes":2113600}}"#).unwrap();
+        assert_eq!(kb.kv_basis.unwrap().file, "kv_basis.bin");
+        let ka: Manifest = serde_json::from_str(r#"{"schema":2,"name":"x","kv_auto":["f16","tbq4_0","tbqg1_0:tbq1_0"]}"#).unwrap();
+        assert_eq!(ka.kv_auto, ["f16", "tbq4_0", "tbqg1_0:tbq1_0"]);
 
         let s2 = r#"{
           "schema": 2,

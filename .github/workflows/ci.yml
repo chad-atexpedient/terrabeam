@@ -5,9 +5,32 @@ on:
   pull_request:
 jobs:
   test:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04 }
+          # every ARM class the release ships: Linux ARM (Graviton, Ampere, DGX Spark's Grace, Raspberry Pi 4/5), Apple Silicon,
+          # Windows on ARM; feature flags as in release.yml
+          - { os: ubuntu-24.04-arm }
+          - { os: macos-15, flags: --no-default-features --features accelerate }
+          - { os: windows-11-arm, flags: --no-default-features }
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace --locked
+      - run: cargo test --workspace --locked ${{ matrix.flags }}
+  # Android (Termux): the NDK build the release ships
+  android:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android
+      - run: cargo install cargo-ndk --locked
+      - run: cargo ndk -t arm64-v8a --platform 24 build --release --locked -p terrabeam --no-default-features
