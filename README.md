@@ -7,7 +7,7 @@ conversation millions of tokens long without ever breaking the prompt cache, the
 knowledge library, and long-term notes. Everything sits behind an ordinary OpenAI-style endpoint, so it works with the
 apps you already use.
 
-**[Quick start](#quick-start)** · [Long-conversation memory](#long-conversation-memory) · [Any model, any app](#any-model-any-app) · [Every machine](#every-machine) ·
+**[Quick start](#quick-start)** · [Long-conversation memory](#long-conversation-memory) · [Any model, any app](#any-model-any-app) · [Every machine](#every-machine) · [Guides](docs/guides/README.md) ·
 [Staircase benchmark](bench/staircase) · [Site](https://chadstthomas-svg.github.io/terrabeam/) ·
 [Results](https://huggingface.co/spaces/tablinum/memory-belongs-to-the-harness)
 
@@ -159,9 +159,14 @@ terrabeam reads the machine and fetches the llama.cpp build made for it, so the 
 A release without the exact build (a fork with fewer targets) falls back in order: other CUDA versions, Vulkan, CPU. iOS
 apps cannot start other programs, so on iPhone and iPad terrabeam will come as a library inside an app (next).
 
+Each machine and each engine has a guide with debugging steps written for agents helping someone set it up:
+[docs/guides](docs/guides/README.md).
+
 ## VRAM, RAM, disk
 
-When a model or a conversation does not fit the GPU, terrabeam moves the next thing one tier down instead of giving up:
+When a model or a conversation does not fit the GPU, terrabeam moves the next thing one tier down instead of giving up. The
+cache side of this is **TurboTerraKV**: caches down to 1 bit per value, the cache in system RAM, and conversations on disk
+([guide](docs/guides/turboterrakv.md)).
 
 | Tier | What moves there | How |
 |---|---|---|
@@ -169,8 +174,10 @@ When a model or a conversation does not fit the GPU, terrabeam moves the next th
 | Disk | long conversations' caches, between turns and across restarts | `--kv-disk` |
 | Disk | the weights that do not fit RAM, read as the model runs | `--ssd` |
 
-- **Low-bit caches.** `--kv` takes llama.cpp's cache types and TurboQuant ones (`tbq4_0`, `tbq2_0`, `tbq1_0`; 4.1 to 1.1 bits
-  per value; `K:V` for different halves) from a build that has them; a manifest's `kv_auto` lists the ones fitting may pick.
+- **Low-bit caches.** `--kv` takes llama.cpp's cache types and TurboTerraKV's TurboQuant ones (`tbq4_0`, `tbq2_0`, `tbq1_0`;
+  4.1 to 1.1 bits per value; `K:V` for different halves) from the
+  [TurboTerraKV llama.cpp build](https://github.com/chadstthomas-svg/llama.cpp/tree/turboterrakv) (NVIDIA, Turing or newer),
+  which a model's manifest names; its `kv_auto` lists the ones fitting may pick.
   Moon-Beam 3 (IQ1_S) on the Staircase benchmark at 1M tokens: `tbq4_0` 85% (91% with the ledger), sums 22 of 32, the same as
   `q4_0`; `tbq2_0` 81%, sums 13 of 32; `tbq1_0` copies the right numbers but adds them up wrong.
 - **Cache in RAM.** With `kv_host`, the GPU keeps about 200 bytes per token and the cache stays in system memory: Moon-Beam 3
