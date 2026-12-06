@@ -848,6 +848,20 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
                 bail!("the {kv} KV cache needs a llama.cpp build with {} caches; {} has none (pass --llama-server, or set \
                        llama_repo in tablinum.json)", if need == "tbqg" { "grouped TurboQuant" } else { "TurboQuant" }, server.display());
             }
+            // the fast kernels are CUDA: a CPU, Vulkan or Metal build of the same fork computes the types on llama.cpp's generic
+            // CPU paths (same answers, slower)
+            let mut probe = std::process::Command::new(&server);
+            probe.arg("--list-devices");
+            if matches!(h.os, "linux" | "android") {
+                let lp = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
+                let dir = server.parent().unwrap_or(Path::new("."));
+                probe.env("LD_LIBRARY_PATH", format!("{}{}{lp}", dir.display(), if lp.is_empty() { "" } else { ":" }));
+            }
+            let devs = probe.output().map(|o| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))).unwrap_or_default();
+            if !sees_cuda(&devs) {
+                eprintln!("terrabeam: note - {} sees no CUDA GPU, so the {kv} KV cache runs on llama.cpp's CPU paths (same answers, \
+                           slower); --kv q8_0 or f16 keeps the cache on this build's own kernels", server.display());
+            }
         }
         let mut args: Vec<String> = vec![
             "-m".into(), gguf.to_string_lossy().into(), "--jinja".into(), "-c".into(), ctx.to_string(),
@@ -1032,6 +1046,11 @@ async fn fetch_hf_snapshot(c: &reqwest::Client, home: &Path, repo: &str, revisio
 }
 
 /// The quant `--ssd` runs when none is given: Q4_K_M (the usual quality / speed point), else the best automatic one.
+/// `llama-server --list-devices` lists a CUDA device ("  CUDA0: NVIDIA ...")
+fn sees_cuda(list: &str) -> bool {
+    list.lines().any(|l| l.trim_start().starts_with("CUDA") && l.contains(':'))
+}
+
 fn ssd_quant(m: &Manifest) -> &Quant {
     m.quants.iter().find(|q| q.name.ends_with("Q4_K_M")).or_else(|| m.quants.iter().find(|q| q.auto)).unwrap_or(&m.quants[0])
 }
@@ -1296,11 +1315,15 @@ pub fn plan_fit<'a>(m: &'a Manifest, h: &hw::Hw, want: Option<u32>, fixed: Optio
         return base(want.unwrap_or(m.context), None);
     }
     let mib = |b: u64| b / (1024 * 1024);
-    // the user's cache type, else the manifest's candidates best first (f16, q8_0 by default)
+    // the user's cache type, else the manifest's candidates best first (f16, q8_0 by default); the TurboQuant caches only on
+    // an NVIDIA machine (their fast kernels are CUDA; elsewhere llama.cpp computes them on its generic CPU paths)
+    let cuda = matches!(h.accel, hw::Accel::Cuda { .. });
     let kvs: Vec<String> = match kv_user {
         Some(k) => vec![k.to_string()],
-        None if !m.kv_auto.is_empty() => m.kv_auto.iter().filter(|k| crate::kvcache::parse(k).is_ok()).cloned().collect(),
-        None => vec!["f16".into(), "q8_0".into()],
+        None => {
+            let auto: Vec<String> = m.kv_auto.iter().filter(|k| crate::kvcache::parse(k).is_ok() && (cuda || !crate::kvcache::is_turbo(k))).cloned().collect();
+            if auto.is_empty() { vec!["f16".into(), "q8_0".into()] } else { auto }
+        }
     };
     let lite = |q: &Quant| q.name.contains("LB");
     // what goes to the device: on a GPU machine the manifest's host tensors stay in system RAM, and the vision projector
@@ -1374,8 +1397,10 @@ pub fn plan_fit<'a>(m: &'a Manifest, h: &hw::Hw, want: Option<u32>, fixed: Optio
             } else {
                 format!("fitted to {what}: {} with {ctx} tokens of context, {kv} KV cache (~{:.1} GB)", q.name, used(q, ctx, &kv))
             };
-            if q.host_bytes > 0 && !h.gpus.is_empty() {
-                note.push_str(&format!(" + {:.1} GB in system RAM ({})", q.host_bytes as f64 / 1e9, m.host_tensors.join(", ")));
+            // (a GPU that shares system memory holds the whole file in its pool: nothing extra in RAM)
+            if q.host_bytes > 0 && !h.gpus.is_empty() && !h.unified() {
+                let which = if m.host_tensors.is_empty() { String::new() } else { format!(" ({})", m.host_tensors.join(", ")) };
+                note.push_str(&format!(" + {:.1} GB in system RAM{which}", q.host_bytes as f64 / 1e9));
             }
             if let Some(s) = m.stretch_at(ctx as u64) {
                 note.push_str(&format!("; {} x{} past the native {} tokens", s.method, s.factor, s.native));
@@ -1813,6 +1838,27 @@ mod fit_tests {
         assert!(past_ram_note(&gpu, &q(30), Path::new("/x"), true, &[]).is_some_and(|n| !n.contains("--ssd chooses")));
         let m = Manifest { quants: vec![Quant { name: "Q8_0".into(), ..q(8) }, Quant { name: "UD-Q4_K_M".into(), ..q(5) }], ..mb3(false) };
         assert_eq!(ssd_quant(&m).name, "UD-Q4_K_M");
+    }
+
+    #[test]
+    fn turboquant_caches_only_on_nvidia() {
+        // MB3's kv_auto lists only TurboQuant caches; a Mac, a CPU or a Vulkan machine plans with f16 / q8_0 instead
+        let m = mb3(false);
+        let mac = hw::Hw { os: "macos", arch: "aarch64", accel: hw::Accel::Metal, gpus: vec![("Apple GPU (unified)".into(), 89_600)],
+            ram_mib: 131_072, gpu_free_mib: vec![], ram_avail_mib: 0 };
+        let cpu = hw::Hw { os: "linux", arch: "x86_64", accel: hw::Accel::Cpu, gpus: vec![], ram_mib: 256 * 1024, gpu_free_mib: vec![], ram_avail_mib: 0 };
+        let vk = hw::Hw { os: "linux", arch: "x86_64", accel: hw::Accel::Vulkan, gpus: vec![("AMD Radeon".into(), 16_384)], ram_mib: 65_536,
+            gpu_free_mib: vec![], ram_avail_mib: 0 };
+        for h in [&mac, &cpu, &vk] {
+            let f = plan_fit(&m, h, None, None, None);
+            // None = llama.cpp's default f16 cache
+            assert!(matches!(f.kv.as_deref(), None | Some("f16" | "q8_0")), "{:?}: {:?} {} {:?}", h.accel, f.kv, f.ctx, f.note);
+        }
+        // the user's choice is kept (at launch terrabeam notes when the build has no CUDA device)
+        assert_eq!(plan_fit(&m, &cpu, None, None, Some("tbq4_0")).kv.as_deref(), Some("tbq4_0"));
+        assert!(sees_cuda("Available devices:\n  CUDA0: NVIDIA RTX A2000 12GB (11904 MiB, 11757 MiB free)\n"));
+        assert!(!sees_cuda("Available devices:\n  (none)\n"));
+        assert!(!sees_cuda("Available devices:\n  Vulkan0: AMD Radeon (RADV) (16384 MiB, 16000 MiB free)\n"));
     }
 
     #[test]

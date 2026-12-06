@@ -29,6 +29,10 @@ both halves is written as that one type.
 | `tbqg2_0` | 2.0625 | 13% | TurboQuant build and K/V bases | grouped 2-bit, for models with calibrated bases |
 | `tbqg1_0` | 1.0625 | 7% | TurboQuant build and K/V bases | grouped 1-bit, for models with calibrated bases |
 
+How well a model takes a low-bit cache depends on the model. Moon-Beam 3 keeps its recall at 2 bits (measured below); a
+small model such as Qwen3-0.6B already drifts with `q8_0`. terrabeam picks TurboQuant caches on its own only for models whose
+manifest lists them in `kv_auto`. With `--kv` on another model, check its answers (or its perplexity) first.
+
 The percentage is the bit count divided by 16. The planner uses the manifest's own figure for a type when it has one
 (`ctx_bytes_per_token`); otherwise it scales and adds 10% for TurboQuant types.
 
@@ -47,6 +51,7 @@ When fitting, it tries each candidate:
 1. **The quant.** The auto quants, best first. Lite-Beam rungs (names with `LB`) come in only when no other quant reaches
    the native 128K.
 2. **The cache type.** With `--kv`, only that type. Otherwise the manifest's `kv_auto` list, best first; default `f16`, `q8_0`.
+   TurboQuant entries count only on an NVIDIA machine; elsewhere the list falls back to `f16`, `q8_0`.
 3. **The place.** VRAM first. RAM (`kv_host`) only on a GPU that does not share system memory.
 
 It keeps the longest context, in 64K steps, within the native window unless you ask for a longer one (a stretch). On a tie
@@ -163,7 +168,9 @@ tbq4_0 is the safe low-bit choice. tbq2_0 keeps recall but loses arithmetic. tbq
 
 ## Requirements
 
-- **GPU:** the TurboQuant kernels are CUDA, for NVIDIA Turing (RTX 20 series) or newer.
+- **GPU:** the fast TurboQuant kernels are CUDA, for NVIDIA Turing (RTX 20 series) or newer. A CPU, Vulkan or Metal build of
+  the same llama.cpp computes the types on its generic CPU paths: the same answers, slower. terrabeam then prints
+  `terrabeam: note - <path> sees no CUDA GPU, so the <kv> KV cache runs on llama.cpp's CPU paths (same answers, slower); --kv q8_0 or f16 keeps the cache on this build's own kernels`.
 - **llama.cpp build:** the manifest names it with `llama_repo` (for example `chadstthomas-svg/llama.cpp`). terrabeam runs
   `llama-server --help` and looks for `tbq` (or `tbqg` for grouped types); without it, terrabeam stops before starting the
   server. `--llama-server <path>` or `TERRABEAM_LLAMA_SERVER` points it at another build.
@@ -199,3 +206,11 @@ Each entry gives the symptom, the check, the cause and the fix.
 11. **First answer on a long conversation is slow.** Symptom: minutes on the first answer (110.8 s at 77,700 tokens in the measurement). Check: the prompt length, and a `saved` line after that answer. Cause: the whole prompt is read once. Fix: expected for the first read. Use `--kv-disk` so the return is fast, or a smaller `--ctx`.
 
 12. **Host RAM too small for the cache in RAM.** Symptom: `<quant> needs <n> GB outside VRAM and <m> GB of RAM is free: llama.cpp reads the other <k> GB from the <disk> as it runs`, or a fit far shorter than expected. Check: free memory when terrabeam starts (`free -g` on Linux); the note shows the RAM it counted. Cause: the cache in RAM is bigger than the RAM the planner may use. Fix: close other programs, use a lower-bit cache, or a smaller `--ctx`. Weights read from disk belong on NVMe or persistent memory, not a hard disk.
+
+13. **A TurboQuant cache on a machine without CUDA.** Symptom: the `sees no CUDA GPU` note above, then slow answers. Check:
+    `<path> --list-devices` lists no `CUDA0`. Cause: a CPU, Vulkan or Metal build (or no NVIDIA driver); the types run on
+    CPU paths. Fix: `--kv q8_0` or `f16` for speed, or `--llama-server` with a CUDA build on an NVIDIA machine.
+
+14. **Garbled answers with a low-bit cache on a model that is not listed for it.** Symptom: repeated or mixed-language text
+    with `--kv tbq2_0` (or even `q8_0`) on a small model. Check: the same prompt with `--kv f16`. Cause: the model does not
+    take that cache well. Fix: a higher-bit cache (`tbq4_0`, `q8_0`, `f16`); use the low-bit types on models that list them.

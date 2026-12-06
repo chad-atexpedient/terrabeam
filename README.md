@@ -176,8 +176,9 @@ cache side of this is **TurboTerraKV**: caches down to 1 bit per value, the cach
 
 - **Low-bit caches.** `--kv` takes llama.cpp's cache types and TurboTerraKV's TurboQuant ones (`tbq4_0`, `tbq2_0`, `tbq1_0`;
   4.1 to 1.1 bits per value; `K:V` for different halves) from the
-  [TurboTerraKV llama.cpp build](https://github.com/chadstthomas-svg/llama.cpp/tree/turboterrakv) (NVIDIA, Turing or newer),
-  which a model's manifest names; its `kv_auto` lists the ones fitting may pick.
+  [TurboTerraKV llama.cpp build](https://github.com/chadstthomas-svg/llama.cpp/tree/turboterrakv) (fast kernels for NVIDIA
+  Turing or newer), which a model's manifest names; its `kv_auto` lists the ones fitting may pick, on NVIDIA machines. How
+  well a model takes a low-bit cache depends on the model, so terrabeam picks them only for models that list them.
   Moon-Beam 3 (IQ1_S) on the Staircase benchmark at 1M tokens: `tbq4_0` 85% (91% with the ledger), sums 22 of 32, the same as
   `q4_0`; `tbq2_0` 81%, sums 13 of 32; `tbq1_0` copies the right numbers but adds them up wrong.
 - **Cache in RAM.** With `kv_host`, the GPU keeps about 200 bytes per token and the cache stays in system memory: Moon-Beam 3
