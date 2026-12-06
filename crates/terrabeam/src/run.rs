@@ -688,7 +688,7 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
     let kv_dir = (a.kv_disk && matches!(chosen, engine::Engine::LlamaCpp | engine::Engine::Vulkan))
         .then(|| crate::kvdisk::dir_for(&home, &m.name, &q.name, kv.as_deref().unwrap_or("f16"), ctx as u64));
     if a.kv_disk && kv_dir.is_none() {
-        eprintln!("terrabeam: --kv-disk is a llama.cpp feature; {} keeps its caches itself", chosen.name());
+        eprintln!("terrabeam: --kv-disk is a llama.cpp feature; {} keeps its caches itself", rt.map(|r| r.name).unwrap_or(chosen.name()));
     }
     if let Some(d) = &kv_dir {
         std::fs::create_dir_all(d).with_context(|| format!("create {}", d.display()))?; // llama-server checks it at start
@@ -923,9 +923,11 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
     let t0 = Instant::now();
     // a Python engine downloads its weights on the first run: allow longer
     let limit = if chosen.is_hf() || chosen == engine::Engine::Custom { 3 * 3600 } else { 1800 };
+    // a runtime preset goes by its own name in the messages (koboldcpp, ollama, ...), not "custom"
+    let ename = rt.filter(|_| chosen == engine::Engine::Custom).map(|r| r.name).unwrap_or(chosen.name());
     loop {
         if let Some(st) = child.try_wait()? {
-            bail!("{} exited ({st}) while loading; see {}", chosen.name(), server_log.display());
+            bail!("{ename} exited ({st}) while loading; see {}", server_log.display());
         }
         let up = match chosen {
             engine::Engine::Custom => runtime::ready(&c, &upstream).await,
@@ -935,7 +937,7 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
             break;
         }
         if t0.elapsed() > Duration::from_secs(limit) {
-            bail!("{} did not become ready in {} min; see {}", chosen.name(), limit / 60, server_log.display());
+            bail!("{ename} did not become ready in {} min; see {}", limit / 60, server_log.display());
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
