@@ -903,7 +903,7 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
         }
         args.extend(long_ctx_args(ctx, h.ram_mib, &a.extra));
         if ssd_stream {
-            args.extend(ssd_offload_args(h.ram_mib, &args, &a.extra));
+            args.extend(ssd_offload_args(h.ram_mib, &h.accel, &args, &a.extra));
         }
         if let Some(d) = &kv_dir {
             args.extend(["--slot-save-path".into(), d.to_string_lossy().into()]);
@@ -1119,7 +1119,8 @@ fn long_ctx_args(ctx: u32, ram_mib: u64, extra: &[String]) -> Vec<String> {
 
 /// llama-server options for SSD-offloaded / over-RAM models: keep weights memory-mapped, read sparse/engram
 /// tensors lazily on demand, skip private `CPU_REPACK` heap duplication, and cap prompt-cache / parallel slots.
-fn ssd_offload_args(ram_mib: u64, existing: &[String], extra: &[String]) -> Vec<String> {
+/// On unified-memory Snapdragon Adreno, keep `-ngl 0` so OpenCL does not allocate gigabytes of extra buffers on the same bus.
+fn ssd_offload_args(ram_mib: u64, accel: &hw::Accel, existing: &[String], extra: &[String]) -> Vec<String> {
     let mut out = vec![];
     let has = |names: &[&str]| {
         existing.iter().chain(extra.iter()).any(|x| {
@@ -1141,6 +1142,9 @@ fn ssd_offload_args(ram_mib: u64, existing: &[String], extra: &[String]) -> Vec<
     if !has(&["-cram", "--cache-ram"]) {
         let cram = if ram_mib <= 20_480 { 512 } else { (ram_mib / 8).clamp(512, 4096) };
         out.extend(["--cache-ram".to_string(), cram.to_string()]);
+    }
+    if matches!(accel, hw::Accel::Adreno) && !has(&["-ngl", "--n-gpu-layers", "--gpu-layers"]) {
+        out.extend(["-ngl".to_string(), "0".to_string()]);
     }
     out
 }
@@ -2024,9 +2028,9 @@ mod fit_tests {
 
     #[test]
     fn ssd_offload_args_respects_overrides_and_low_ram() {
-        let a = ssd_offload_args(16 * 1024, &[], &[]);
-        assert_eq!(a, vec!["--load-mode", "mmap", "--lazy-mode", "on", "--no-repack", "-np", "1", "--cache-ram", "512"]);
-        let b = ssd_offload_args(64 * 1024, &["--cache-ram".into(), "4096".into()], &["--no-repack".into()]);
+        let a = ssd_offload_args(16 * 1024, &hw::Accel::Adreno, &[], &[]);
+        assert_eq!(a, vec!["--load-mode", "mmap", "--lazy-mode", "on", "--no-repack", "-np", "1", "--cache-ram", "512", "-ngl", "0"]);
+        let b = ssd_offload_args(64 * 1024, &hw::Accel::Cpu, &["--cache-ram".into(), "4096".into()], &["--no-repack".into()]);
         assert_eq!(b, vec!["--load-mode", "mmap", "--lazy-mode", "on", "-np", "1"]);
     }
 }
