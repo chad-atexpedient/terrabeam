@@ -879,15 +879,13 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
             let flag = match k_.as_str() { "temperature" => "--temp", "top_p" => "--top-p", "top_k" => "--top-k", "min_p" => "--min-p", "presence_penalty" => "--presence-penalty", "repeat_penalty" => "--repeat-penalty", _ => continue };
             args.extend([flag.to_string(), v.to_string()]);
         }
+        let has_vision = mmproj.is_some() || given(&["-mm", "--mmproj", "--mmproj-url"]);
+        let has_ext_draft = mtp.is_some() || given(&["-md", "--model-draft", "-hfmd", "--hf-repo-draft", "-hffd", "--hf-file-draft"]);
         if let Some((d, n)) = &mtp {
             args.extend(["-md".into(), d.to_string_lossy().into(), "-ngld".into(), "99".into(), "--spec-type".into(), "draft-mtp".into(),
                 "--spec-draft-n-max".into(), n.to_string()]);
-        } else if !a.no_mtp && gguf_has_nextn_mtp(&gguf) && !given(&["--spec-type"]) {
-            // Models with baked-in GGUF MTP layers (`<arch>.nextn_predict_layers > 0`, e.g. Qwen4) enable ngram + draft-mtp
-            args.extend(["--spec-type".into(), "ngram-mod,draft-mtp".into()]);
-            if !given(&["--spec-draft-n-max"]) {
-                args.extend(["--spec-draft-n-max".into(), "3".into()]);
-            }
+        } else {
+            args.extend(builtin_mtp_args(a.no_mtp, has_vision, has_ext_draft, &gguf, &a.extra));
         }
         if let Some((_, f, scale)) = &adapter {
             args.extend(["--lora-scaled".into(), format!("{}:{scale}", f.to_string_lossy())]);
@@ -1125,21 +1123,54 @@ fn long_ctx_args(ctx: u32, ram_mib: u64, extra: &[String]) -> Vec<String> {
     out
 }
 
-fn gguf_has_nextn_mtp(path: &Path) -> bool {
-    use std::io::{BufReader, Read, Seek, SeekFrom};
+fn builtin_mtp_args(no_mtp: bool, has_vision: bool, has_ext_draft: bool, gguf: &Path, extra: &[String]) -> Vec<String> {
+    let has = |flag: &str| extra.iter().any(|x| x == flag || x.starts_with(&format!("{flag}=")));
+    if no_mtp || has_vision || has_ext_draft || has("--spec-type") || !gguf_has_nextn_mtp(gguf) {
+        return vec![];
+    }
+    let mut out = vec!["--spec-type".to_string(), "ngram-mod,draft-mtp".to_string()];
+    if !has("--spec-draft-n-max") {
+        out.extend(["--spec-draft-n-max".to_string(), "3".to_string()]);
+    }
+    out
+}
 
-    fn read_u32<R: Read>(r: &mut R) -> Option<u32> {
+/// Detect verified baked-in Qwen4 (`qwen4exp` / `qwen4`) MTP support by checking GGUF architecture, positive
+/// `nextn_predict_layers`, and required NextN tensors across GGUF split files (using buffered relative seeks).
+fn gguf_has_nextn_mtp(path: &Path) -> bool {
+    use std::io::{BufReader, Read};
+
+    struct NextnPart {
+        arch: Option<String>,
+        nextn_layers: i64,
+        has_eh_proj: bool,
+        has_enorm: bool,
+        has_hnorm: bool,
+    }
+
+    fn read_u32(r: &mut BufReader<std::fs::File>) -> Option<u32> {
         let mut b = [0u8; 4];
         r.read_exact(&mut b).ok()?;
         Some(u32::from_le_bytes(b))
     }
-    fn read_u64<R: Read>(r: &mut R) -> Option<u64> {
+    fn read_u64(r: &mut BufReader<std::fs::File>) -> Option<u64> {
         let mut b = [0u8; 8];
         r.read_exact(&mut b).ok()?;
         Some(u64::from_le_bytes(b))
     }
-    fn skip<R: Seek>(r: &mut R, n: u64) -> Option<()> {
-        r.seek(SeekFrom::Current(i64::try_from(n).ok()?)).ok().map(|_| ())
+    fn skip(r: &mut BufReader<std::fs::File>, n: u64) -> Option<()> {
+        r.seek_relative(i64::try_from(n).ok()?).ok()
+    }
+    fn read_small_str(r: &mut BufReader<std::fs::File>, max_len: u64) -> Option<Option<String>> {
+        let len = read_u64(r)?;
+        if len <= max_len {
+            let mut buf = vec![0u8; len as usize];
+            r.read_exact(&mut buf).ok()?;
+            Some(String::from_utf8(buf).ok())
+        } else {
+            skip(r, len)?;
+            Some(None)
+        }
     }
     fn scalar_width(ty: u32) -> Option<u64> {
         match ty {
@@ -1150,7 +1181,7 @@ fn gguf_has_nextn_mtp(path: &Path) -> bool {
             _ => None,
         }
     }
-    fn skip_val<R: Read + Seek>(r: &mut R, ty: u32, depth: u8) -> Option<()> {
+    fn skip_val(r: &mut BufReader<std::fs::File>, ty: u32, depth: u8) -> Option<()> {
         if depth > 8 {
             return None;
         }
@@ -1179,60 +1210,86 @@ fn gguf_has_nextn_mtp(path: &Path) -> bool {
             _ => None,
         }
     }
+    fn parse_part(p: &Path, check_kv: bool) -> Option<NextnPart> {
+        let f = std::fs::File::open(p).ok()?;
+        let mut r = BufReader::new(f);
+        let mut magic = [0u8; 4];
+        r.read_exact(&mut magic).ok()?;
+        if &magic != b"GGUF" {
+            return None;
+        }
+        read_u32(&mut r).filter(|&v| v == 2 || v == 3)?;
+        let tensors = read_u64(&mut r)?;
+        let kv_count = read_u64(&mut r)?;
+        let mut out = NextnPart { arch: None, nextn_layers: 0, has_eh_proj: false, has_enorm: false, has_hnorm: false };
+        for _ in 0..kv_count.min(16_384) {
+            let key = read_small_str(&mut r, 256)?;
+            let ty = read_u32(&mut r)?;
+            if check_kv && key.as_deref() == Some("general.architecture") && ty == 8 {
+                out.arch = read_small_str(&mut r, 64)?;
+                continue;
+            }
+            if check_kv && key.as_deref().is_some_and(|k| k.ends_with(".nextn_predict_layers")) {
+                let n = match ty {
+                    4 => read_u32(&mut r).map(|v| v as i64),
+                    5 => read_u32(&mut r).map(|v| (v as i32) as i64),
+                    10 => read_u64(&mut r).and_then(|v| i64::try_from(v).ok()),
+                    11 => read_u64(&mut r).map(|v| v as i64),
+                    _ => {
+                        skip_val(&mut r, ty, 0)?;
+                        continue;
+                    }
+                };
+                if let Some(v) = n {
+                    out.nextn_layers = out.nextn_layers.max(v);
+                }
+                continue;
+            }
+            skip_val(&mut r, ty, 0)?;
+        }
+        if check_kv && (!matches!(out.arch.as_deref(), Some("qwen4exp" | "qwen4")) || out.nextn_layers <= 0) {
+            return Some(out);
+        }
+        for _ in 0..tensors.min(65_536) {
+            let name = read_small_str(&mut r, 256)?;
+            let ndims = read_u32(&mut r)?;
+            skip(&mut r, u64::from(ndims).checked_mul(8)? + 12)?;
+            if let Some(t) = name.as_deref() {
+                if t.ends_with(".nextn.eh_proj.weight") || t == "nextn.eh_proj.weight" {
+                    out.has_eh_proj = true;
+                } else if t.ends_with(".nextn.enorm.weight") || t == "nextn.enorm.weight" {
+                    out.has_enorm = true;
+                } else if t.ends_with(".nextn.hnorm.weight") || t == "nextn.hnorm.weight" {
+                    out.has_hnorm = true;
+                }
+                if out.has_eh_proj && out.has_enorm && out.has_hnorm {
+                    break;
+                }
+            }
+        }
+        Some(out)
+    }
 
-    let Ok(f) = std::fs::File::open(path) else {
+    let Some(first) = parse_part(path, true) else {
         return false;
     };
-    let mut r = BufReader::new(f);
-    let mut magic = [0u8; 4];
-    if r.read_exact(&mut magic).is_err() || &magic != b"GGUF" {
+    if !matches!(first.arch.as_deref(), Some("qwen4exp" | "qwen4")) || first.nextn_layers <= 0 {
         return false;
     }
-    let Some(ver) = read_u32(&mut r).filter(|&v| v == 2 || v == 3) else {
-        return false;
-    };
-    let _ = ver;
-    let Some(_tensors) = read_u64(&mut r) else {
-        return false;
-    };
-    let Some(kv_count) = read_u64(&mut r) else {
-        return false;
-    };
-    for _ in 0..kv_count.min(4096) {
-        let Some(klen) = read_u64(&mut r) else { break };
-        let key = if klen <= 256 {
-            let mut kb = vec![0u8; klen as usize];
-            if r.read_exact(&mut kb).is_err() {
-                break;
-            }
-            String::from_utf8(kb).ok()
-        } else {
-            if skip(&mut r, klen).is_none() {
-                break;
-            }
-            None
-        };
-        let Some(ty) = read_u32(&mut r) else { break };
-        if key.as_deref().is_some_and(|k| k.ends_with(".nextn_predict_layers")) {
-            let n = match ty {
-                4 => read_u32(&mut r).map(|v| v as i64),
-                5 => read_u32(&mut r).map(|v| (v as i32) as i64),
-                10 => read_u64(&mut r).and_then(|v| i64::try_from(v).ok()),
-                11 => read_u64(&mut r).map(|v| v as i64),
-                _ => {
-                    if skip_val(&mut r, ty, 0).is_none() {
-                        break;
-                    }
-                    continue;
+    let (mut eh, mut en, mut hn) = (first.has_eh_proj, first.has_enorm, first.has_hnorm);
+    if eh && en && hn {
+        return true;
+    }
+    if let (Some(dir), Some(fname)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) {
+        for part in split_parts(fname).into_iter().skip(1) {
+            if let Some(p) = parse_part(&dir.join(part), false) {
+                eh |= p.has_eh_proj;
+                en |= p.has_enorm;
+                hn |= p.has_hnorm;
+                if eh && en && hn {
+                    return true;
                 }
-            };
-            if n.is_some_and(|v| v > 0) {
-                return true;
             }
-            continue;
-        }
-        if skip_val(&mut r, ty, 0).is_none() {
-            break;
         }
     }
     false
@@ -2162,11 +2219,11 @@ mod fit_tests {
 
     #[test]
     fn gguf_mtp_detection_checks_nextn_metadata() {
-        fn write_gguf(path: &Path, kvs: &[(&str, u32, &[u8])]) {
+        fn write_gguf(path: &Path, kvs: &[(&str, u32, &[u8])], tensors: &[&str]) {
             let mut buf = Vec::new();
             buf.extend_from_slice(b"GGUF");
             buf.extend_from_slice(&3u32.to_le_bytes());
-            buf.extend_from_slice(&0u64.to_le_bytes());
+            buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
             buf.extend_from_slice(&(kvs.len() as u64).to_le_bytes());
             for (k, ty, val) in kvs {
                 buf.extend_from_slice(&(k.len() as u64).to_le_bytes());
@@ -2174,41 +2231,64 @@ mod fit_tests {
                 buf.extend_from_slice(&ty.to_le_bytes());
                 buf.extend_from_slice(val);
             }
+            for t in tensors {
+                buf.extend_from_slice(&(t.len() as u64).to_le_bytes());
+                buf.extend_from_slice(t.as_bytes());
+                buf.extend_from_slice(&1u32.to_le_bytes());
+                buf.extend_from_slice(&4u64.to_le_bytes());
+                buf.extend_from_slice(&0u32.to_le_bytes());
+                buf.extend_from_slice(&0u64.to_le_bytes());
+            }
             std::fs::write(path, buf).unwrap();
         }
         let dir = std::env::temp_dir().join(format!("tb-gguf-mtp-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let arch_str = |s: &str| {
+        let gstr = |s: &str| {
             let mut v = (s.len() as u64).to_le_bytes().to_vec();
             v.extend_from_slice(s.as_bytes());
             v
         };
-        // u32 array `[10, 20]` exercises ARRAY value skipping ahead of the target KV key
-        let mut arr = Vec::new();
-        arr.extend_from_slice(&4u32.to_le_bytes());
-        arr.extend_from_slice(&2u64.to_le_bytes());
-        arr.extend_from_slice(&10u32.to_le_bytes());
-        arr.extend_from_slice(&20u32.to_le_bytes());
+        let mut sarr = Vec::new();
+        sarr.extend_from_slice(&8u32.to_le_bytes());
+        sarr.extend_from_slice(&64u64.to_le_bytes());
+        for i in 0..64 {
+            sarr.extend_from_slice(&gstr(&format!("tok_{i}")));
+        }
 
+        // Complete Qwen4 model with string array + required NextN tensors -> enabled
         let q4 = dir.join("qwen4.gguf");
-        write_gguf(&q4, &[
-            ("general.architecture", 8, &arch_str("qwen4exp")),
-            ("qwen4exp.dummy_arr", 9, &arr),
-            ("qwen4exp.nextn_predict_layers", 4, &1u32.to_le_bytes()),
-        ]);
+        write_gguf(
+            &q4,
+            &[("general.architecture", 8, &gstr("qwen4exp")), ("tokenizer.ggml.tokens", 9, &sarr), ("qwen4exp.nextn_predict_layers", 4, &1u32.to_le_bytes())],
+            &["blk.40.nextn.eh_proj.weight", "blk.40.nextn.enorm.weight", "blk.40.nextn.hnorm.weight"],
+        );
         assert!(gguf_has_nextn_mtp(&q4));
+        assert_eq!(builtin_mtp_args(false, false, false, &q4, &[]), vec!["--spec-type", "ngram-mod,draft-mtp", "--spec-draft-n-max", "3"]);
+        // Vision projector or external draft must suppress built-in draft-mtp
+        assert!(builtin_mtp_args(false, true, false, &q4, &[]).is_empty());
+        assert!(builtin_mtp_args(false, false, true, &q4, &[]).is_empty());
+        assert!(builtin_mtp_args(true, false, false, &q4, &[]).is_empty());
 
-        // Gemma3n lacks nextn_predict_layers even if manifest lists per_layer_token_embd
+        // Trunk-only Qwen4 retaining nextn_predict_layers without NextN tensors -> disabled
+        let trunk = dir.join("qwen4-trunk.gguf");
+        write_gguf(&trunk, &[("general.architecture", 8, &gstr("qwen4exp")), ("qwen4exp.nextn_predict_layers", 4, &1u32.to_le_bytes())], &["blk.0.attn_q.weight"]);
+        assert!(!gguf_has_nextn_mtp(&trunk));
+
+        // Split GGUF with NextN tensors on shard 2 -> detected across splits
+        let s1 = dir.join("split-00001-of-00002.gguf");
+        let s2 = dir.join("split-00002-of-00002.gguf");
+        write_gguf(&s1, &[("general.architecture", 8, &gstr("qwen4exp")), ("qwen4exp.nextn_predict_layers", 4, &1u32.to_le_bytes())], &["blk.0.attn_q.weight"]);
+        write_gguf(&s2, &[], &["blk.40.nextn.eh_proj.weight", "blk.40.nextn.enorm.weight", "blk.40.nextn.hnorm.weight"]);
+        assert!(gguf_has_nextn_mtp(&s1));
+
+        // Unsupported architecture (GLM4 / Gemma3n) -> disabled even with metadata/tensors
+        let glm4 = dir.join("glm4.gguf");
+        write_gguf(&glm4, &[("general.architecture", 8, &gstr("glm4")), ("glm4.nextn_predict_layers", 4, &1u32.to_le_bytes())], &["blk.40.nextn.eh_proj.weight", "blk.40.nextn.enorm.weight", "blk.40.nextn.hnorm.weight"]);
+        assert!(!gguf_has_nextn_mtp(&glm4));
+
         let g3n = dir.join("gemma3n.gguf");
-        write_gguf(&g3n, &[
-            ("general.architecture", 8, &arch_str("gemma3n")),
-            ("gemma3n.block_count", 4, &30u32.to_le_bytes()),
-        ]);
+        write_gguf(&g3n, &[("general.architecture", 8, &gstr("gemma3n")), ("gemma3n.block_count", 4, &30u32.to_le_bytes())], &[]);
         assert!(!gguf_has_nextn_mtp(&g3n));
-
-        let zero = dir.join("zero.gguf");
-        write_gguf(&zero, &[("qwen4exp.nextn_predict_layers", 4, &0u32.to_le_bytes())]);
-        assert!(!gguf_has_nextn_mtp(&zero));
         assert!(!gguf_has_nextn_mtp(&dir.join("missing.gguf")));
         std::fs::remove_dir_all(dir).ok();
     }
