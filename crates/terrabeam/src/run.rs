@@ -882,9 +882,12 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
         if let Some((d, n)) = &mtp {
             args.extend(["-md".into(), d.to_string_lossy().into(), "-ngld".into(), "99".into(), "--spec-type".into(), "draft-mtp".into(),
                 "--spec-draft-n-max".into(), n.to_string()]);
-        } else if !a.no_mtp && m.host_tensors.iter().any(|t| t == "per_layer_token_embd") && !given(&["--spec-type"]) {
-            // Qwen4 (`qwen4exp`) bakes its `nextn` MTP head into the main GGUF
-            args.extend(["--spec-type".into(), "ngram-mod,draft-mtp".into(), "--spec-draft-n-max".into(), "3".into()]);
+        } else if !a.no_mtp && gguf_has_nextn_mtp(&gguf) && !given(&["--spec-type"]) {
+            // Models with baked-in GGUF MTP layers (`<arch>.nextn_predict_layers > 0`, e.g. Qwen4) enable ngram + draft-mtp
+            args.extend(["--spec-type".into(), "ngram-mod,draft-mtp".into()]);
+            if !given(&["--spec-draft-n-max"]) {
+                args.extend(["--spec-draft-n-max".into(), "3".into()]);
+            }
         }
         if let Some((_, f, scale)) = &adapter {
             args.extend(["--lora-scaled".into(), format!("{}:{scale}", f.to_string_lossy())]);
@@ -1120,6 +1123,119 @@ fn long_ctx_args(ctx: u32, ram_mib: u64, extra: &[String]) -> Vec<String> {
         out.extend(["--cache-ram".to_string(), (ram_mib / 4).clamp(2048, 32768).to_string()]);
     }
     out
+}
+
+fn gguf_has_nextn_mtp(path: &Path) -> bool {
+    use std::io::{BufReader, Read, Seek, SeekFrom};
+
+    fn read_u32<R: Read>(r: &mut R) -> Option<u32> {
+        let mut b = [0u8; 4];
+        r.read_exact(&mut b).ok()?;
+        Some(u32::from_le_bytes(b))
+    }
+    fn read_u64<R: Read>(r: &mut R) -> Option<u64> {
+        let mut b = [0u8; 8];
+        r.read_exact(&mut b).ok()?;
+        Some(u64::from_le_bytes(b))
+    }
+    fn skip<R: Seek>(r: &mut R, n: u64) -> Option<()> {
+        r.seek(SeekFrom::Current(i64::try_from(n).ok()?)).ok().map(|_| ())
+    }
+    fn scalar_width(ty: u32) -> Option<u64> {
+        match ty {
+            0 | 1 | 7 => Some(1),
+            2 | 3 => Some(2),
+            4 | 5 | 6 => Some(4),
+            10 | 11 | 12 => Some(8),
+            _ => None,
+        }
+    }
+    fn skip_val<R: Read + Seek>(r: &mut R, ty: u32, depth: u8) -> Option<()> {
+        if depth > 8 {
+            return None;
+        }
+        if let Some(w) = scalar_width(ty) {
+            return skip(r, w);
+        }
+        match ty {
+            8 => {
+                let len = read_u64(r)?;
+                skip(r, len)
+            }
+            9 => {
+                let elem = read_u32(r)?;
+                let count = read_u64(r)?;
+                if count > 10_000_000 {
+                    return None;
+                }
+                if let Some(w) = scalar_width(elem) {
+                    return skip(r, count.checked_mul(w)?);
+                }
+                for _ in 0..count {
+                    skip_val(r, elem, depth + 1)?;
+                }
+                Some(())
+            }
+            _ => None,
+        }
+    }
+
+    let Ok(f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut r = BufReader::new(f);
+    let mut magic = [0u8; 4];
+    if r.read_exact(&mut magic).is_err() || &magic != b"GGUF" {
+        return false;
+    }
+    let Some(ver) = read_u32(&mut r).filter(|&v| v == 2 || v == 3) else {
+        return false;
+    };
+    let _ = ver;
+    let Some(_tensors) = read_u64(&mut r) else {
+        return false;
+    };
+    let Some(kv_count) = read_u64(&mut r) else {
+        return false;
+    };
+    for _ in 0..kv_count.min(4096) {
+        let Some(klen) = read_u64(&mut r) else { break };
+        let key = if klen <= 256 {
+            let mut kb = vec![0u8; klen as usize];
+            if r.read_exact(&mut kb).is_err() {
+                break;
+            }
+            String::from_utf8(kb).ok()
+        } else {
+            if skip(&mut r, klen).is_none() {
+                break;
+            }
+            None
+        };
+        let Some(ty) = read_u32(&mut r) else { break };
+        if key.as_deref().is_some_and(|k| k.ends_with(".nextn_predict_layers")) {
+            let n = match ty {
+                4 => read_u32(&mut r).map(|v| v as i64),
+                5 => read_u32(&mut r).map(|v| (v as i32) as i64),
+                10 => read_u64(&mut r).and_then(|v| i64::try_from(v).ok()),
+                11 => read_u64(&mut r).map(|v| v as i64),
+                _ => {
+                    if skip_val(&mut r, ty, 0).is_none() {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            if n.is_some_and(|v| v > 0) {
+                return true;
+            }
+            continue;
+        }
+        if skip_val(&mut r, ty, 0).is_none() {
+            break;
+        }
+    }
+    false
 }
 
 /// llama-server options for SSD-offloaded / over-RAM models: keep weights memory-mapped, read sparse/engram
@@ -2042,5 +2158,58 @@ mod fit_tests {
         assert_eq!(c, vec!["--load-mode", "mmap", "--lazy-mode", "on", "--no-repack", "-np", "1", "--cache-ram", "4096"]);
         let d = launch_mem_args(1_048_576, 64 * 1024, &hw::Accel::Cpu, false, &[], &[]);
         assert_eq!(d, vec!["-np", "1", "--cache-ram", "16384"]);
+    }
+
+    #[test]
+    fn gguf_mtp_detection_checks_nextn_metadata() {
+        fn write_gguf(path: &Path, kvs: &[(&str, u32, &[u8])]) {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"GGUF");
+            buf.extend_from_slice(&3u32.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
+            buf.extend_from_slice(&(kvs.len() as u64).to_le_bytes());
+            for (k, ty, val) in kvs {
+                buf.extend_from_slice(&(k.len() as u64).to_le_bytes());
+                buf.extend_from_slice(k.as_bytes());
+                buf.extend_from_slice(&ty.to_le_bytes());
+                buf.extend_from_slice(val);
+            }
+            std::fs::write(path, buf).unwrap();
+        }
+        let dir = std::env::temp_dir().join(format!("tb-gguf-mtp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let arch_str = |s: &str| {
+            let mut v = (s.len() as u64).to_le_bytes().to_vec();
+            v.extend_from_slice(s.as_bytes());
+            v
+        };
+        // u32 array `[10, 20]` exercises ARRAY value skipping ahead of the target KV key
+        let mut arr = Vec::new();
+        arr.extend_from_slice(&4u32.to_le_bytes());
+        arr.extend_from_slice(&2u64.to_le_bytes());
+        arr.extend_from_slice(&10u32.to_le_bytes());
+        arr.extend_from_slice(&20u32.to_le_bytes());
+
+        let q4 = dir.join("qwen4.gguf");
+        write_gguf(&q4, &[
+            ("general.architecture", 8, &arch_str("qwen4exp")),
+            ("qwen4exp.dummy_arr", 9, &arr),
+            ("qwen4exp.nextn_predict_layers", 4, &1u32.to_le_bytes()),
+        ]);
+        assert!(gguf_has_nextn_mtp(&q4));
+
+        // Gemma3n lacks nextn_predict_layers even if manifest lists per_layer_token_embd
+        let g3n = dir.join("gemma3n.gguf");
+        write_gguf(&g3n, &[
+            ("general.architecture", 8, &arch_str("gemma3n")),
+            ("gemma3n.block_count", 4, &30u32.to_le_bytes()),
+        ]);
+        assert!(!gguf_has_nextn_mtp(&g3n));
+
+        let zero = dir.join("zero.gguf");
+        write_gguf(&zero, &[("qwen4exp.nextn_predict_layers", 4, &0u32.to_le_bytes())]);
+        assert!(!gguf_has_nextn_mtp(&zero));
+        assert!(!gguf_has_nextn_mtp(&dir.join("missing.gguf")));
+        std::fs::remove_dir_all(dir).ok();
     }
 }
