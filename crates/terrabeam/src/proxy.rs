@@ -64,9 +64,11 @@ pub struct Px {
     pub sticky: Mutex<VecDeque<(u64, Arc<String>)>>,
     /// long conversations' KV caches on disk (`--kv-disk`): restored before a request, saved after a long one
     pub kvdisk: Option<Arc<crate::kvdisk::KvDisk>>,
+    /// characters per token used by the ledger sliding window when translating token budgets to history bytes
+    pub window_cpt: usize,
 }
 
-const STICKY_CAP: usize = 4;
+const STICKY_CAP: usize = 8;
 
 /// The sliding window counts characters, at a conservative 2 per token (CSV text is ~1.6, prose ~4.5).
 const WINDOW_CHARS_PER_TOKEN: usize = 2;
@@ -76,13 +78,18 @@ const WINDOW_CHARS_PER_TOKEN: usize = 2;
 /// (the server's cache keeps working) until the history has grown by another block. wc = 0 keeps no history.
 /// Drop the oldest history so that what is left (before the last user turn `i`) fits `wt` tokens; the start moves in blocks
 /// at user-turn boundaries (see `window_start`) so consecutive requests keep a common prefix.
+#[cfg(test)]
 fn apply_window(msgs: &mut Vec<Value>, i: usize, wt: usize, extra: &mut Vec<(&'static str, String)>) {
+    apply_window_with_cpt(msgs, i, wt, WINDOW_CHARS_PER_TOKEN, extra);
+}
+
+fn apply_window_with_cpt(msgs: &mut Vec<Value>, i: usize, wt: usize, cpt: usize, extra: &mut Vec<(&'static str, String)>) {
     let first = usize::from(msgs.first().is_some_and(|m| m["role"] == "system"));
     if i <= first {
         return;
     }
     let chars: Vec<usize> = msgs.iter().map(content_len).collect();
-    let mut s = window_start(&chars, first, i, wt * WINDOW_CHARS_PER_TOKEN);
+    let mut s = window_start(&chars, first, i, wt.saturating_mul(cpt.max(1)));
     while s < i && msgs[s]["role"] != "user" {
         s += 1;
     }
@@ -116,10 +123,12 @@ fn is_personal(q: &str) -> bool {
     q.split(|c: char| !c.is_alphanumeric() && c != '\'').any(|w| matches!(w.to_lowercase().as_str(), "my" | "i" | "me" | "mine" | "our" | "we" | "i'm" | "i've"))
 }
 
-fn sticky_key(scope: &str, text: &str) -> u64 {
+fn sticky_key(scope: &str, user_ord: usize, prev_text: &str, text: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     scope.hash(&mut h);
+    user_ord.hash(&mut h);
+    prev_text.hash(&mut h);
     text.hash(&mut h);
     h.finish()
 }
@@ -129,7 +138,7 @@ impl Px {
         Px {
             upstream, http: http_client(), eg, tables, format, k, model, served: None, mem, mem_k: 3, history: None, recorder: None,
             library_tool: false, toolset: Default::default(), max_steps: 6, harness: String::new(), cache: Mutex::new((HashMap::new(), VecDeque::new())),
-            max_body: 256 << 20, tools: vec![], ledger: None, sticky: Mutex::new(VecDeque::new()), kvdisk: None,
+            max_body: 256 << 20, tools: vec![], ledger: None, sticky: Mutex::new(VecDeque::new()), kvdisk: None, window_cpt: WINDOW_CHARS_PER_TOKEN,
         }
     }
 }
@@ -354,9 +363,8 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
                 let rec = tokio::task::block_in_place(|| {
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         // the turns before the question; a long last turn is a pasted document, its body is indexed too
-                        let (t, n) = ledger::conversation_of(msgs);
-                        let tr: Vec<(ledger::Role, u32, &str)> = t.iter().map(|(r, j, s)| (*r, *j, s.as_str())).collect();
-                        lg.recall_with(&key, &tr, n.max(i as u32 + 1), &q, lg.cfg.k, lg.cfg.evidence && !is_off(&None, &evh))
+                        let (t, n) = ledger::conversation_borrowed(msgs);
+                        lg.recall_with_borrowed(&key, &t, n.max(i as u32 + 1), &q, lg.cfg.k, lg.cfg.evidence && !is_off(&None, &evh))
                     }))
                 });
                 match rec {
@@ -402,17 +410,24 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
         srcs.extend(note_texts.iter().map(|t| inject::Src { table: "memory", title: "", text: t }));
         srcs.extend(hits.iter().map(|h| inject::Src { table: &h.table, title: &h.passage.title, text: &h.passage.text }));
         let scope = format!("{user}|{session}");
+        let mut user_ord = 0usize;
         if let Some(msgs) = v.get_mut("messages").and_then(|m| m.as_array_mut()) {
-            // earlier long user turns get back exactly what was injected into them before
+            // earlier injected user turns (short or long) get back exactly what was injected into them before so
+            // upstream prompt prefixes remain byte-identical across turns even when reasoning/tool messages sit in between
             let st = px.sticky.lock().unwrap();
-            if !st.is_empty() {
-                for j in 0..i {
-                    if msgs[j]["role"] == "user" && content_len(&msgs[j]) > inject::LONG {
-                        let key = sticky_key(&scope, &history::text_of(&msgs[j]));
+            for j in 0..i {
+                if msgs[j]["role"] == "user" {
+                    if !st.is_empty() {
+                        let key = {
+                            let prev = if j > 0 { history::text_cow(&msgs[j - 1]) } else { std::borrow::Cow::Borrowed("") };
+                            let cur = history::text_cow(&msgs[j]);
+                            sticky_key(&scope, user_ord, &prev, &cur)
+                        };
                         if let Some((_, inj)) = st.iter().find(|(k, _)| *k == key) {
                             inject::replace_text(msgs, j, inj.to_string());
                         }
                     }
+                    user_ord += 1;
                 }
             }
         }
@@ -424,16 +439,17 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
                 _ => inject::V1_TAIL,
             };
             let new = inject::compose_with(px.format, &text, &srcs, &inject::new_nonce(), tail);
-            if text.len() > inject::LONG {
+            if let Some(msgs) = v.get_mut("messages").and_then(|m| m.as_array_mut()) {
+                let key = {
+                    let prev = if i > 0 { history::text_cow(&msgs[i - 1]) } else { std::borrow::Cow::Borrowed("") };
+                    sticky_key(&scope, user_ord, &prev, &text)
+                };
                 let mut st = px.sticky.lock().unwrap();
-                let key = sticky_key(&scope, &text);
                 st.retain(|(k, _)| *k != key);
                 st.push_back((key, Arc::new(new.clone())));
                 while st.len() > STICKY_CAP {
                     st.pop_front();
                 }
-            }
-            if let Some(msgs) = v.get_mut("messages").and_then(|m| m.as_array_mut()) {
                 inject::replace_text(msgs, i, new);
             }
             sources = hits.iter().map(|h| format!("{}:{}", h.table, h.pid)).collect();
@@ -452,7 +468,7 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
     };
     if let (Some(wt), Some(msgs)) = (window, v.get_mut("messages").and_then(|m| m.as_array_mut())) {
         if let Some(i) = msgs.iter().rposition(|m| m.get("role").and_then(|r| r.as_str()) == Some("user")) {
-            apply_window(msgs, i, wt, &mut extra);
+            apply_window_with_cpt(msgs, i, wt, px.window_cpt, &mut extra);
         }
     }
     if !sources.is_empty() {
@@ -973,5 +989,61 @@ mod tests {
         let mut c = json!({"tools": [{"type": "function", "function": {"name": "get_weather"}}, tools[0].clone()]});
         final_step(&mut c, libtools::ToolSet { library: true, ..Default::default() });
         assert!(c.get("tool_choice").is_none(), "client tools stay callable");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn short_injected_turns_keep_prefix_identical_across_turns() {
+        let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let s2 = seen.clone();
+        let up = Router::new().route(
+            "/v1/chat/completions",
+            post(move |body: Bytes| {
+                let s2 = s2.clone();
+                async move {
+                    s2.lock().unwrap().push(serde_json::from_slice(&body).unwrap());
+                    Json(json!({"choices": [{"index": 0, "message": {"role": "assistant", "content": "The valve rating is 438 kPa."}, "finish_reason": "stop"}]}))
+                }
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ua = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, up).await.ok() });
+        let home = std::env::temp_dir().join(format!("tb-px-sticky-{}", std::process::id()));
+        let mem = Arc::new(memory::Memory::open(&home, memory::Mode::Off));
+        let mut px = Px::new(format!("http://{ua}"), None, vec![], inject::Format::Tablinum, 3, "m".into(), mem);
+        px.ledger = Some(Arc::new(ledger::Ledger::new(ledger::Cfg { mode: ledger::Mode::Auto, rerank: false, ..Default::default() }, None, None)));
+        let px = Arc::new(px);
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pa = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, router(px)).await.ok() });
+        let mut msgs = vec![json!({"role": "system", "content": "be brief"})];
+        for i in 0..100 {
+            if i == 12 {
+                msgs.push(json!({"role": "user", "content": "Quick note for later: The backup valve rating in sector B is 438 kPa."}));
+                msgs.push(json!({"role": "assistant", "content": "Noted."}));
+            }
+            msgs.push(json!({"role": "user", "content": format!("Balcony tomato note {i} with extra padding words so the session crosses 8K chars easily.")}));
+            msgs.push(json!({"role": "assistant", "content": "Noted."}));
+        }
+        assert!(msgs.iter().map(content_len).sum::<usize>() > ledger::MIN_CHARS);
+        let c = reqwest::Client::new();
+        let mut turn1 = msgs.clone();
+        turn1.push(json!({"role": "user", "content": "What is the backup valve rating in sector B?"}));
+        let r1 = c.post(format!("http://{pa}/v1/chat/completions")).json(&json!({"messages": turn1})).send().await.unwrap();
+        assert!(r1.status().is_success(), "{}", r1.status());
+        let mut turn2 = turn1.clone();
+        turn2.push(json!({"role": "assistant", "content": "The valve rating is 438 kPa."}));
+        turn2.push(json!({"role": "user", "content": "And which sector was that in?"}));
+        let r2 = c.post(format!("http://{pa}/v1/chat/completions")).json(&json!({"messages": turn2})).send().await.unwrap();
+        assert!(r2.status().is_success(), "{}", r2.status());
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        let m1 = seen[0]["messages"].as_array().unwrap();
+        let m2 = seen[1]["messages"].as_array().unwrap();
+        assert_ne!(m1.last().unwrap()["content"], "What is the backup valve rating in sector B?", "turn 1 short question got ledger excerpts injected");
+        assert_eq!(m1[..], m2[..m1.len()], "turn 2 must replay the exact injected short turn 1 prefix so llama.cpp KV prefix cache hits");
+        assert_ne!(sticky_key("u|s", 1, "Noted.", "Continue"), sticky_key("u|s", 2, "Noted.", "Continue"));
+        assert_ne!(sticky_key("u|s", 1, "A", "Continue"), sticky_key("u|s", 1, "B", "Continue"));
+        std::fs::remove_dir_all(home).ok();
     }
 }
