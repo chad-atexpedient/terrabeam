@@ -744,15 +744,7 @@ impl Ledger {
                     .filter_map(|&u| {
                         let d = unit_chunk(u);
                         let ut = s.unit_text(u, &doc_spans);
-                        if let Some(&x) = bm.get(&d) {
-                            let ok = if unit_sent(u) > 0 { memindex::terms(&mut a, ut).iter().any(|t| qt.contains(t)) || holds_id(&qids, ut) } else { x > 0.5 };
-                            ok.then_some((x, u))
-                        } else if let Some(&sim) = dense_sc.get(&d) {
-                            let ok = if unit_sent(u) > 0 { memindex::terms(&mut a, ut).iter().any(|t| qt.contains(t)) || holds_id(&qids, ut) } else { sim >= 0.35 };
-                            ok.then_some((sim * 5.0, u))
-                        } else {
-                            None
-                        }
+                        score_no_rerank_unit(unit_sent(u), ut, bm.get(&d).copied(), dense_sc.get(&d).copied(), &qt, &qids, &mut a).map(|sc| (sc, u))
                     })
                     .collect(),
             };
@@ -1029,6 +1021,30 @@ impl Ledger {
         best.truncate((k / 2).max(2));
         best
     }
+}
+
+/// Fallback scoring when cross-encoder reranking is off or unavailable: use passing BM25 first, and always try
+/// strong dense similarity even if BM25 was weak or absent.
+fn score_no_rerank_unit(
+    sent_idx: u32,
+    ut: &str,
+    bm: Option<f32>,
+    dense: Option<f32>,
+    qt: &[String],
+    qids: &[String],
+    a: &mut memindex::TextAnalyzer,
+) -> Option<f32> {
+    if sent_idx > 0 {
+        let ok = memindex::terms(a, ut).iter().any(|t| qt.contains(t)) || holds_id(qids, ut);
+        if !ok {
+            return None;
+        }
+        return bm.or_else(|| dense.filter(|&sim| sim >= 0.35).map(|sim| sim * 5.0));
+    }
+    if let Some(x) = bm.filter(|&x| x > 0.5) {
+        return Some(x);
+    }
+    dense.filter(|&sim| sim >= 0.35).map(|sim| sim * 5.0)
 }
 
 /// Excerpts as reference passages (oldest first), labelled with where they come from.
@@ -1419,5 +1435,19 @@ mod tests {
         let h2: Vec<&str> = r_borrowed.hits.iter().map(|h| h.text.as_str()).collect();
         assert_eq!(h1, h2);
         assert!(h2.iter().any(|t| t.contains("912 RPM")), "{h2:?}");
+    }
+
+    #[test]
+    fn dense_fallback_runs_when_bm25_is_weak_or_absent() {
+        let mut a = memindex::analyzer();
+        let qt = memindex::terms(&mut a, "lodging receipt");
+        let qids: Vec<String> = vec![];
+        // Whole chunk with weak BM25 (<= 0.5) must still accept strong dense similarity (>= 0.35).
+        assert_eq!(score_no_rerank_unit(0, "hotel folio paid", Some(0.2), Some(0.72), &qt, &qids, &mut a), Some(0.72 * 5.0));
+        // Passing BM25 still takes precedence, and weak BM25 + weak dense stays rejected.
+        assert_eq!(score_no_rerank_unit(0, "lodging receipt", Some(1.4), Some(0.8), &qt, &qids, &mut a), Some(1.4));
+        assert_eq!(score_no_rerank_unit(0, "unrelated line", Some(0.2), Some(0.2), &qt, &qids, &mut a), None);
+        // Document sentence requires lexical or ID overlap, then falls back from absent/weak BM25 to dense.
+        assert_eq!(score_no_rerank_unit(1, "lodging summary line", None, Some(0.6), &qt, &qids, &mut a), Some(3.0));
     }
 }
