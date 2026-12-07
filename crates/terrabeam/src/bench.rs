@@ -39,7 +39,7 @@ pub struct BenchArgs {
     #[arg(long, value_parser = crate::kvcache::parse)]
     pub kv: Option<String>,
     /// use this llama-server binary instead of the pinned release (llama.cpp only)
-    #[arg(long)]
+    #[arg(long, env = "TERRABEAM_LLAMA_SERVER")]
     pub llama_server: Option<String>,
     /// do not load the vision projector (llama.cpp and Vulkan only)
     #[arg(long)]
@@ -152,7 +152,15 @@ fn engine_applies_overrides(e: engine::Engine, a: &BenchArgs) -> bool {
     !(a.kv.is_some() || a.no_vision) || matches!(e, engine::Engine::LlamaCpp | engine::Engine::Vulkan)
 }
 
+fn reject_custom_engine_command(value: Option<&std::ffi::OsStr>) -> Result<()> {
+    if value.is_some() {
+        bail!("terrabeam bench cannot run while TERRABEAM_ENGINE_CMD is set; unset it to benchmark the ranked engines");
+    }
+    Ok(())
+}
+
 pub async fn bench(a: BenchArgs) -> Result<()> {
+    reject_custom_engine_command(std::env::var_os("TERRABEAM_ENGINE_CMD").as_deref())?;
     let exe = std::env::current_exe()?;
     let home = fetch::home();
     let mut pass: Vec<String> = vec![];
@@ -334,5 +342,13 @@ mod tests {
         a.no_vision = false;
         assert!(override_args(&a).is_empty());
         assert!(engine_applies_overrides(engine::Engine::Vllm, &a));
+    }
+
+    #[test]
+    fn bench_rejects_inherited_custom_engine_command() {
+        use std::ffi::OsStr;
+        assert!(reject_custom_engine_command(None).is_ok());
+        let err = reject_custom_engine_command(Some(OsStr::new("my-wrapper --model {model}"))).unwrap_err();
+        assert!(err.to_string().contains("TERRABEAM_ENGINE_CMD"));
     }
 }
