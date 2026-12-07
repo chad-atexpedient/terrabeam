@@ -879,13 +879,11 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
             let flag = match k_.as_str() { "temperature" => "--temp", "top_p" => "--top-p", "top_k" => "--top-k", "min_p" => "--min-p", "presence_penalty" => "--presence-penalty", "repeat_penalty" => "--repeat-penalty", _ => continue };
             args.extend([flag.to_string(), v.to_string()]);
         }
-        let has_vision = mmproj.is_some() || given(&["-mm", "--mmproj", "--mmproj-url"]);
-        let has_ext_draft = mtp.is_some() || given(&["-md", "--model-draft", "-hfmd", "--hf-repo-draft", "-hffd", "--hf-file-draft"]);
         if let Some((d, n)) = &mtp {
             args.extend(["-md".into(), d.to_string_lossy().into(), "-ngld".into(), "99".into(), "--spec-type".into(), "draft-mtp".into(),
                 "--spec-draft-n-max".into(), n.to_string()]);
         } else {
-            args.extend(builtin_mtp_args(a.no_mtp, has_vision, has_ext_draft, &gguf, &a.extra));
+            args.extend(builtin_mtp_args(a.no_mtp, mmproj.is_some(), &gguf, &a.extra));
         }
         if let Some((_, f, scale)) = &adapter {
             args.extend(["--lora-scaled".into(), format!("{}:{scale}", f.to_string_lossy())]);
@@ -1123,13 +1121,21 @@ fn long_ctx_args(ctx: u32, ram_mib: u64, extra: &[String]) -> Vec<String> {
     out
 }
 
-fn builtin_mtp_args(no_mtp: bool, has_vision: bool, has_ext_draft: bool, gguf: &Path, extra: &[String]) -> Vec<String> {
-    let has = |flag: &str| extra.iter().any(|x| x == flag || x.starts_with(&format!("{flag}=")));
-    if no_mtp || has_vision || has_ext_draft || has("--spec-type") || !gguf_has_nextn_mtp(gguf) {
+fn builtin_mtp_args(no_mtp: bool, has_mmproj: bool, gguf: &Path, extra: &[String]) -> Vec<String> {
+    let has_any = |names: &[&str]| {
+        extra.iter().any(|x| names.contains(&x.as_str()) || names.iter().any(|n| x.starts_with(&format!("{n}="))))
+    };
+    let has_vision = has_mmproj || has_any(&["-mm", "--mmproj", "-mmu", "--mmproj-url"]);
+    let has_ext_draft = has_any(&[
+        "-md", "--model-draft", "--spec-draft-model",
+        "-hfmd", "-hfd", "-hfrd", "--hf-repo-draft", "--spec-draft-hf",
+        "-hffd", "--hf-file-draft",
+    ]);
+    if no_mtp || has_vision || has_ext_draft || has_any(&["--spec-type"]) || !gguf_has_nextn_mtp(gguf) {
         return vec![];
     }
     let mut out = vec!["--spec-type".to_string(), "ngram-mod,draft-mtp".to_string()];
-    if !has("--spec-draft-n-max") {
+    if !has_any(&["--spec-draft-n-max"]) {
         out.extend(["--spec-draft-n-max".to_string(), "3".to_string()]);
     }
     out
@@ -2263,11 +2269,14 @@ mod fit_tests {
             &["blk.40.nextn.eh_proj.weight", "blk.40.nextn.enorm.weight", "blk.40.nextn.hnorm.weight"],
         );
         assert!(gguf_has_nextn_mtp(&q4));
-        assert_eq!(builtin_mtp_args(false, false, false, &q4, &[]), vec!["--spec-type", "ngram-mod,draft-mtp", "--spec-draft-n-max", "3"]);
-        // Vision projector or external draft must suppress built-in draft-mtp
-        assert!(builtin_mtp_args(false, true, false, &q4, &[]).is_empty());
-        assert!(builtin_mtp_args(false, false, true, &q4, &[]).is_empty());
-        assert!(builtin_mtp_args(true, false, false, &q4, &[]).is_empty());
+        assert_eq!(builtin_mtp_args(false, false, &q4, &[]), vec!["--spec-type", "ngram-mod,draft-mtp", "--spec-draft-n-max", "3"]);
+        // Vision projector or any external draft alias must suppress built-in draft-mtp
+        assert!(builtin_mtp_args(false, true, &q4, &[]).is_empty());
+        assert!(builtin_mtp_args(true, false, &q4, &[]).is_empty());
+        for flag in ["-mm", "--mmproj", "-mmu", "--mmproj-url", "-md", "--model-draft", "--spec-draft-model", "--spec-draft-hf", "-hfd", "-hfrd", "--hf-repo-draft"] {
+            assert!(builtin_mtp_args(false, false, &q4, &[flag.into(), "val".into()]).is_empty(), "{flag} must suppress built-in MTP");
+            assert!(builtin_mtp_args(false, false, &q4, &[format!("{flag}=val")]).is_empty(), "{flag}=val must suppress built-in MTP");
+        }
 
         // Trunk-only Qwen4 retaining nextn_predict_layers without NextN tensors -> disabled
         let trunk = dir.join("qwen4-trunk.gguf");
