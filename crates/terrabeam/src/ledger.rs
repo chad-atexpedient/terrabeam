@@ -973,24 +973,16 @@ impl Ledger {
                         dense_ids = s.ix.dense(&qv, CAND, |_| true).into_iter().map(|x| x.1).collect();
                     }
                 }
-                let qids = exact_ids(sq);
-                let cap = if ce.is_some() { self.cfg.cand_rerank } else { 0 };
-                let cand = rrf_cap(&[&lex_ids, &dense_ids], s, &qids, cap);
-                if cand.is_empty() {
-                    continue;
-                }
-                s.ensure_spans(&cand, doc, doc_spans);
-                // entity words must appear in the candidate: a hop follows the entity, not the topic
+                // Filter to eligible hop units BEFORE capping candidate chunks so bridge chunks already in `sel`
+                // cannot consume `cand_rerank` budget ahead of the linked target facts.
                 let ents_l: Vec<String> = ents.iter().map(|e| e.to_lowercase()).collect();
                 let has_ent = |t: &str| {
                     let t = t.to_lowercase();
                     ents_l.iter().any(|e| t.split(|c: char| !c.is_alphanumeric() && c != '-').any(|w| w == e))
                 };
-                let units: Vec<u64> = s
-                    .units(&cand, doc, doc_spans)
-                    .into_iter()
-                    .filter(|&u| !sel.iter().any(|y| y.1 == u) && has_ent(s.unit_text(u, doc_spans)) && (unit_sent(u) == 0 || memindex::terms(a, s.unit_text(u, doc_spans)).len() >= 2))
-                    .collect();
+                let qids = exact_ids(sq);
+                let cap = if ce.is_some() { self.cfg.cand_rerank } else { 0 };
+                let units = hop_candidates(s, sel, &has_ent, doc, doc_spans, lex_ids, dense_ids, &qids, cap, a);
                 if units.is_empty() {
                     continue;
                 }
@@ -1021,6 +1013,46 @@ impl Ledger {
         best.truncate((k / 2).max(2));
         best
     }
+}
+
+/// Filter candidate chunks to eligible hop units (not already in `sel`, carrying a bridge entity, and >= 2 content
+/// words in doc mode) BEFORE applying [`rrf_cap`], so rejected chunks never exhaust `cand_rerank`.
+#[allow(clippy::too_many_arguments)]
+fn hop_candidates(
+    s: &Sess,
+    sel: &[(f32, u64)],
+    has_ent: &impl Fn(&str) -> bool,
+    doc: bool,
+    doc_spans: &mut HashMap<u32, Vec<(usize, usize)>>,
+    lex_ids: Vec<u32>,
+    dense_ids: Vec<u32>,
+    qids: &[String],
+    cap: usize,
+    a: &mut memindex::TextAnalyzer,
+) -> Vec<u64> {
+    let mut raw = lex_ids.clone();
+    raw.extend_from_slice(&dense_ids);
+    raw.sort_unstable();
+    raw.dedup();
+    if raw.is_empty() {
+        return vec![];
+    }
+    s.ensure_spans(&raw, doc, doc_spans);
+    let mut cand_units: HashMap<u32, Vec<u64>> = HashMap::new();
+    for &d in &raw {
+        let kept: Vec<u64> = s
+            .units(&[d], doc, doc_spans)
+            .into_iter()
+            .filter(|&u| !sel.iter().any(|y| y.1 == u) && has_ent(s.unit_text(u, doc_spans)) && (unit_sent(u) == 0 || memindex::terms(a, s.unit_text(u, doc_spans)).len() >= 2))
+            .collect();
+        if !kept.is_empty() {
+            cand_units.insert(d, kept);
+        }
+    }
+    let lex_ok: Vec<u32> = lex_ids.into_iter().filter(|d| cand_units.contains_key(d)).collect();
+    let dense_ok: Vec<u32> = dense_ids.into_iter().filter(|d| cand_units.contains_key(d)).collect();
+    let cand = rrf_cap(&[&lex_ok, &dense_ok], s, qids, cap);
+    cand.into_iter().filter_map(|d| cand_units.remove(&d)).flatten().collect()
 }
 
 /// Fallback scoring when cross-encoder reranking is off or unavailable: use passing BM25 first, and always try
@@ -1449,5 +1481,35 @@ mod tests {
         assert_eq!(score_no_rerank_unit(0, "unrelated line", Some(0.2), Some(0.2), &qt, &qids, &mut a), None);
         // Document sentence requires lexical or ID overlap, then falls back from absent/weak BM25 to dense.
         assert_eq!(score_no_rerank_unit(1, "lodging summary line", None, Some(0.6), &qt, &qids, &mut a), Some(3.0));
+    }
+
+    #[test]
+    fn hop_filters_ineligible_chunks_before_rrf_cap() {
+        let l = Ledger::new(Cfg { mode: Mode::Auto, cand_rerank: 1, ..Cfg::default() }, None, None);
+        let mut s = Sess::default();
+        let mut a = memindex::analyzer();
+        let texts = [
+            "Daniel carried the key in sector seven.",
+            "Oak vault maintenance checklist only.",
+            "Daniel locked the oak vault behind the cedar panel.",
+        ];
+        for (ord, t) in texts.iter().enumerate() {
+            let off = s.arena.len();
+            s.arena.push_str(t);
+            let terms = memindex::terms(&mut a, t);
+            s.ix.push(&terms, None);
+            s.chunks.push(Chunk { turn: ord as u32, role: Role::User, ord: ord as u32, off, len: t.len() as u32 });
+        }
+        let sel = vec![(10.0, unit(0, 0))];
+        let subs = vec!["Where is the oak vault?".to_string()];
+        let mut doc_spans = HashMap::new();
+        let out = l.hop(&s, &subs, &sel, 6, 3.0, false, &mut a, &mut doc_spans);
+        assert_eq!(out.len(), 1, "entity bridge must find chunk 2: {out:?}");
+        assert_eq!(unit_chunk(out[0].1), 2);
+
+        // Chunks 0 (in sel) and 1 (lacks entity "daniel") outrank chunk 2 in BM25; cap=1 must still return chunk 2.
+        let has_ent = |t: &str| t.to_lowercase().contains("daniel");
+        let kept = hop_candidates(&s, &sel, &has_ent, false, &mut doc_spans, vec![0, 1, 2], vec![], &[], 1, &mut a);
+        assert_eq!(kept, vec![unit(2, 0)]);
     }
 }

@@ -80,11 +80,10 @@ struct StickySess {
 }
 
 impl StickySess {
-    fn get(&self, key: u64) -> Option<Arc<String>> {
-        self.entries.get(&key).cloned()
-    }
-
     fn insert(&mut self, key: u64, val: Arc<String>, active: &std::collections::HashSet<u64>) {
+        if val.len() > STICKY_BYTES_PER_SESS {
+            return;
+        }
         if let Some(prev) = self.entries.insert(key, val.clone()) {
             self.bytes = self.bytes.saturating_sub(prev.len());
             self.order.retain(|&k| k != key);
@@ -110,11 +109,14 @@ pub struct StickyCache {
 }
 
 impl StickyCache {
-    fn get(&self, scope: &str, key: u64) -> Option<Arc<String>> {
-        self.sessions.iter().find(|(s, _)| s == scope).and_then(|(_, sess)| sess.get(key))
+    fn snapshot(&self, scope: &str) -> Option<HashMap<u64, Arc<String>>> {
+        self.sessions.iter().find(|(s, _)| s == scope).map(|(_, sess)| sess.entries.clone())
     }
 
     fn insert(&mut self, scope: &str, key: u64, val: Arc<String>, active: &std::collections::HashSet<u64>) {
+        if val.len() > STICKY_BYTES_PER_SESS {
+            return;
+        }
         let pos = self.sessions.iter().position(|(s, _)| s == scope);
         let mut entry = match pos {
             Some(p) => self.sessions.remove(p).unwrap(),
@@ -492,42 +494,48 @@ async fn chat(State(px): State<Arc<Px>>, headers: HeaderMap, body: axum::body::B
         srcs.extend(note_texts.iter().map(|t| inject::Src { table: "memory", title: "", text: t }));
         srcs.extend(hits.iter().map(|h| inject::Src { table: &h.table, title: &h.passage.title, text: &h.passage.text }));
         let scope = format!("{user}|{session}");
-        let mut pfx = PrefixHasher::new();
-        let mut active_sticky = std::collections::HashSet::new();
-        if let Some(msgs) = v.get_mut("messages").and_then(|m| m.as_array_mut()) {
-            // Walk canonical history sequentially: earlier injected user turns replay identically only when the full
-            // preceding conversation prefix matches (preventing stale replay across branched histories).
-            let st = px.sticky.lock().unwrap();
-            for j in 0..i {
-                let role = msgs[j]["role"].as_str().unwrap_or("").to_string();
-                if role == "user" {
-                    let key = sticky_key(&scope, pfx.fp(), &history::text_cow(&msgs[j]));
-                    active_sticky.insert(key);
-                    if let Some(inj) = st.get(&scope, key) {
-                        inject::replace_text(msgs, j, inj.to_string());
+        let snap = px.sticky.lock().unwrap().snapshot(&scope);
+        if snap.is_some() || !srcs.is_empty() {
+            let mut pfx = PrefixHasher::new();
+            let mut active_sticky = std::collections::HashSet::new();
+            if let Some(msgs) = v.get_mut("messages").and_then(|m| m.as_array_mut()) {
+                // Walk canonical history without holding the sticky lock, fingerprinting pre-injection canonical
+                // messages so evicting an earlier turn never invalidates retained downstream keys.
+                for j in 0..i {
+                    let mut repl: Option<String> = None;
+                    {
+                        let role = msgs[j]["role"].as_str().unwrap_or("");
+                        let cur = history::text_cow(&msgs[j]);
+                        if role == "user" {
+                            let key = sticky_key(&scope, pfx.fp(), &cur);
+                            active_sticky.insert(key);
+                            if let Some(inj) = snap.as_ref().and_then(|m| m.get(&key)) {
+                                repl = Some(inj.to_string());
+                            }
+                        }
+                        pfx.step(role, &cur);
+                    }
+                    if let Some(inj) = repl {
+                        inject::replace_text(msgs, j, inj);
                     }
                 }
-                let final_txt = history::text_cow(&msgs[j]);
-                pfx.step(&role, &final_txt);
             }
-        }
-        if !srcs.is_empty() {
-            // the conversation's own excerpts (no library passage, no memory note) get the conversation tail when configured
-            let conv_only = srcs.iter().all(|s| s.table == "conversation");
-            let tail = match px.ledger.as_ref().map(|l| l.cfg.tail) {
-                Some(ledger::Tail::Conversation) if conv_only => inject::CONV_TAIL,
-                _ => inject::V1_TAIL,
-            };
-            let new = inject::compose_with(px.format, &text, &srcs, &inject::new_nonce(), tail);
-            let key = sticky_key(&scope, pfx.fp(), &text);
-            active_sticky.insert(key);
-            let mut st = px.sticky.lock().unwrap();
-            st.insert(&scope, key, Arc::new(new.clone()), &active_sticky);
-            drop(st);
-            if let Some(msgs) = v.get_mut("messages").and_then(|m| m.as_array_mut()) {
-                inject::replace_text(msgs, i, new);
+            if !srcs.is_empty() {
+                // the conversation's own excerpts (no library passage, no memory note) get the conversation tail when configured
+                let conv_only = srcs.iter().all(|s| s.table == "conversation");
+                let tail = match px.ledger.as_ref().map(|l| l.cfg.tail) {
+                    Some(ledger::Tail::Conversation) if conv_only => inject::CONV_TAIL,
+                    _ => inject::V1_TAIL,
+                };
+                let new = inject::compose_with(px.format, &text, &srcs, &inject::new_nonce(), tail);
+                let key = sticky_key(&scope, pfx.fp(), &text);
+                active_sticky.insert(key);
+                px.sticky.lock().unwrap().insert(&scope, key, Arc::new(new.clone()), &active_sticky);
+                if let Some(msgs) = v.get_mut("messages").and_then(|m| m.as_array_mut()) {
+                    inject::replace_text(msgs, i, new);
+                }
+                sources = hits.iter().map(|h| format!("{}:{}", h.table, h.pid)).collect();
             }
-            sources = hits.iter().map(|h| format!("{}:{}", h.table, h.pid)).collect();
         }
     }
     // sliding window: the ledger has indexed the whole conversation; upstream sees only its recent part. It applies whether or
@@ -1147,6 +1155,17 @@ mod tests {
         assert_eq!(m_branch[m1.len() - 1]["content"], "What is the backup valve rating in sector B?", "prior turn on diverged branch must not replay stale 438 kPa cache");
         let branch_q = m_branch.last().unwrap()["content"].as_str().unwrap();
         assert!(branch_q.contains("912 kPa") && !branch_q.contains("438 kPa"), "branched conversation must not replay discarded 438 kPa cache: {branch_q}");
+
+        // Entries larger than STICKY_BYTES_PER_SESS must not be cached, and evicting an early entry preserves downstream keys.
+        let mut sc = StickyCache::default();
+        let active = std::collections::HashSet::new();
+        sc.insert("u|big", 1, Arc::new("x".repeat(STICKY_BYTES_PER_SESS + 1)), &active);
+        assert!(sc.snapshot("u|big").is_none());
+        let mut p1 = PrefixHasher::new();
+        p1.step("user", "raw turn 1");
+        let k2 = sticky_key("u|big", p1.fp(), "raw turn 2");
+        sc.insert("u|big", k2, Arc::new("inj2".into()), &active);
+        assert_eq!(sc.snapshot("u|big").unwrap().get(&k2).map(|s| s.as_str()), Some("inj2"));
         std::fs::remove_dir_all(home).ok();
     }
 }
