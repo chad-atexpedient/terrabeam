@@ -18,7 +18,10 @@ use std::time::{Duration, Instant};
 const EMBED_REPO: (&str, &str) = ("sentence-transformers/static-retrieval-mrl-en-v1", "f60985c706f192d45d218078e49e5a8b6f15283a");
 const EMBED_FILES: &[&str] = &["0_StaticEmbedding/tokenizer.json", "0_StaticEmbedding/model.safetensors"];
 const CE_REPO: (&str, &str) = ("cross-encoder/ms-marco-MiniLM-L6-v2", "233902d25c440f23af6f7d6e94d2946bac0bee0a");
+#[cfg(feature = "ort")]
 const CE_FILES: &[&str] = &["config.json", "tokenizer.json", "onnx/model.onnx"];
+#[cfg(not(feature = "ort"))]
+const CE_FILES: &[&str] = &["config.json", "tokenizer.json", "model.safetensors"];
 /// upstream release for manifests that pin none (any GGUF repo): b13002 runs Qwen4 (`qwen4exp`) and every flag terrabeam passes
 const DEFAULT_LLAMA_TAG: &str = "b13002";
 const DEFAULT_LLAMA_REPO: &str = "ggml-org/llama.cpp";
@@ -808,7 +811,9 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
         let hv = if chosen == engine::Engine::Vulkan { hw::Hw { accel: hw::Accel::Vulkan, ..h.clone() } } else { h.clone() };
         let gguf = files.get(&q, &c).await?;
         let gpu = matches!(h.accel, hw::Accel::Cuda { .. } | hw::Accel::Metal | hw::Accel::Vulkan | hw::Accel::Adreno);
-        if let Some(n) = past_ram_note(&h, &q, &gguf, a.ssd, &a.extra) {
+        let over_ram = past_ram_note(&h, &q, &gguf, a.ssd, &a.extra);
+        let ssd_stream = a.ssd || over_ram.is_some();
+        if let Some(n) = over_ram {
             eprintln!("terrabeam: {n}");
         }
         let mtp = match (&m.mtp, gpu && !a.no_mtp) {
@@ -885,6 +890,8 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
         if let Some((d, n)) = &mtp {
             args.extend(["-md".into(), d.to_string_lossy().into(), "-ngld".into(), "99".into(), "--spec-type".into(), "draft-mtp".into(),
                 "--spec-draft-n-max".into(), n.to_string()]);
+        } else {
+            args.extend(builtin_mtp_args(a.no_mtp, mmproj.is_some(), &gguf, &a.extra));
         }
         if let Some((_, f, scale)) = &adapter {
             args.extend(["--lora-scaled".into(), format!("{}:{scale}", f.to_string_lossy())]);
@@ -901,13 +908,13 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
                 args.extend(["-fa".into(), "on".into()]); // a quantized V cache needs flash attention
             }
         }
-        args.extend(long_ctx_args(ctx, h.ram_mib, &a.extra));
         if let Some(d) = &kv_dir {
             args.extend(["--slot-save-path".into(), d.to_string_lossy().into()]);
             if ctx <= 262_144 && !given(&["-np", "--parallel"]) {
                 args.extend(["-np".into(), "1".into()]); // the saved cache is slot 0's
             }
         }
+        args.extend(launch_mem_args(ctx, h.ram_mib, &h.accel, ssd_stream, &args, &a.extra));
         if let Some(s) = m.stretch_at(ctx as u64).filter(|_| !given(&["--rope-scaling"])) {
             args.extend(llama_stretch_args(&s));
         }
@@ -1095,6 +1102,14 @@ fn host_ot(patterns: &[String]) -> Option<String> {
     (!patterns.is_empty()).then(|| patterns.iter().map(|p| format!("{p}=CPU")).collect::<Vec<_>>().join(","))
 }
 
+fn launch_mem_args(ctx: u32, ram_mib: u64, accel: &hw::Accel, ssd_stream: bool, existing: &[String], extra: &[String]) -> Vec<String> {
+    if ssd_stream {
+        ssd_offload_args(ram_mib, accel, existing, extra)
+    } else {
+        long_ctx_args(ctx, ram_mib, extra)
+    }
+}
+
 /// llama-server options for a long context (> 256K), unless given after `--`: one slot (the whole context for one
 /// conversation, not split between parallel slots) and a host-RAM prompt cache large enough to keep a few long prompts.
 /// No `--cache-reuse`: hybrid (recurrent) models cannot shift their cache; llama.cpp reuses it only when a new prompt extends
@@ -1110,6 +1125,218 @@ fn long_ctx_args(ctx: u32, ram_mib: u64, extra: &[String]) -> Vec<String> {
     }
     if !has(&["-cram", "--cache-ram"]) {
         out.extend(["--cache-ram".to_string(), (ram_mib / 4).clamp(2048, 32768).to_string()]);
+    }
+    out
+}
+
+fn builtin_mtp_args(no_mtp: bool, has_mmproj: bool, gguf: &Path, extra: &[String]) -> Vec<String> {
+    let has_any = |names: &[&str]| {
+        extra.iter().any(|x| names.contains(&x.as_str()) || names.iter().any(|n| x.starts_with(&format!("{n}="))))
+    };
+    let has_vision = has_mmproj || has_any(&["-mm", "--mmproj", "-mmu", "--mmproj-url"]);
+    let has_ext_draft = has_any(&[
+        "-md", "--model-draft", "--spec-draft-model",
+        "-hfmd", "-hfd", "-hfrd", "--hf-repo-draft", "--spec-draft-hf",
+        "-hffd", "--hf-file-draft",
+    ]);
+    if no_mtp || has_vision || has_ext_draft || has_any(&["--spec-type"]) || !gguf_has_nextn_mtp(gguf) {
+        return vec![];
+    }
+    let mut out = vec!["--spec-type".to_string(), "ngram-mod,draft-mtp".to_string()];
+    if !has_any(&["--spec-draft-n-max"]) {
+        out.extend(["--spec-draft-n-max".to_string(), "3".to_string()]);
+    }
+    out
+}
+
+/// Detect verified baked-in Qwen4 (`qwen4exp` / `qwen4`) MTP support by checking GGUF architecture, positive
+/// `nextn_predict_layers`, and required NextN tensors across GGUF split files (using buffered relative seeks).
+fn gguf_has_nextn_mtp(path: &Path) -> bool {
+    use std::io::{BufReader, Read};
+
+    struct NextnPart {
+        arch: Option<String>,
+        nextn_layers: i64,
+        has_eh_proj: bool,
+        has_enorm: bool,
+        has_hnorm: bool,
+    }
+
+    fn read_u32(r: &mut BufReader<std::fs::File>) -> Option<u32> {
+        let mut b = [0u8; 4];
+        r.read_exact(&mut b).ok()?;
+        Some(u32::from_le_bytes(b))
+    }
+    fn read_u64(r: &mut BufReader<std::fs::File>) -> Option<u64> {
+        let mut b = [0u8; 8];
+        r.read_exact(&mut b).ok()?;
+        Some(u64::from_le_bytes(b))
+    }
+    fn skip(r: &mut BufReader<std::fs::File>, n: u64) -> Option<()> {
+        r.seek_relative(i64::try_from(n).ok()?).ok()
+    }
+    fn read_small_str(r: &mut BufReader<std::fs::File>, max_len: u64) -> Option<Option<String>> {
+        let len = read_u64(r)?;
+        if len <= max_len {
+            let mut buf = vec![0u8; len as usize];
+            r.read_exact(&mut buf).ok()?;
+            Some(String::from_utf8(buf).ok())
+        } else {
+            skip(r, len)?;
+            Some(None)
+        }
+    }
+    fn scalar_width(ty: u32) -> Option<u64> {
+        match ty {
+            0 | 1 | 7 => Some(1),
+            2 | 3 => Some(2),
+            4 | 5 | 6 => Some(4),
+            10 | 11 | 12 => Some(8),
+            _ => None,
+        }
+    }
+    fn skip_val(r: &mut BufReader<std::fs::File>, ty: u32, depth: u8) -> Option<()> {
+        if depth > 8 {
+            return None;
+        }
+        if let Some(w) = scalar_width(ty) {
+            return skip(r, w);
+        }
+        match ty {
+            8 => {
+                let len = read_u64(r)?;
+                skip(r, len)
+            }
+            9 => {
+                let elem = read_u32(r)?;
+                let count = read_u64(r)?;
+                if count > 10_000_000 {
+                    return None;
+                }
+                if let Some(w) = scalar_width(elem) {
+                    return skip(r, count.checked_mul(w)?);
+                }
+                for _ in 0..count {
+                    skip_val(r, elem, depth + 1)?;
+                }
+                Some(())
+            }
+            _ => None,
+        }
+    }
+    fn parse_part(p: &Path, check_kv: bool) -> Option<NextnPart> {
+        let f = std::fs::File::open(p).ok()?;
+        let mut r = BufReader::new(f);
+        let mut magic = [0u8; 4];
+        r.read_exact(&mut magic).ok()?;
+        if &magic != b"GGUF" {
+            return None;
+        }
+        read_u32(&mut r).filter(|&v| v == 2 || v == 3)?;
+        let tensors = read_u64(&mut r)?;
+        let kv_count = read_u64(&mut r)?;
+        let mut out = NextnPart { arch: None, nextn_layers: 0, has_eh_proj: false, has_enorm: false, has_hnorm: false };
+        for _ in 0..kv_count.min(16_384) {
+            let key = read_small_str(&mut r, 256)?;
+            let ty = read_u32(&mut r)?;
+            if check_kv && key.as_deref() == Some("general.architecture") && ty == 8 {
+                out.arch = read_small_str(&mut r, 64)?;
+                continue;
+            }
+            if check_kv && key.as_deref().is_some_and(|k| k.ends_with(".nextn_predict_layers")) {
+                let n = match ty {
+                    4 => read_u32(&mut r).map(|v| v as i64),
+                    5 => read_u32(&mut r).map(|v| (v as i32) as i64),
+                    10 => read_u64(&mut r).and_then(|v| i64::try_from(v).ok()),
+                    11 => read_u64(&mut r).map(|v| v as i64),
+                    _ => {
+                        skip_val(&mut r, ty, 0)?;
+                        continue;
+                    }
+                };
+                if let Some(v) = n {
+                    out.nextn_layers = out.nextn_layers.max(v);
+                }
+                continue;
+            }
+            skip_val(&mut r, ty, 0)?;
+        }
+        if check_kv && (!matches!(out.arch.as_deref(), Some("qwen4exp" | "qwen4")) || out.nextn_layers <= 0) {
+            return Some(out);
+        }
+        for _ in 0..tensors.min(65_536) {
+            let name = read_small_str(&mut r, 256)?;
+            let ndims = read_u32(&mut r)?;
+            skip(&mut r, u64::from(ndims).checked_mul(8)? + 12)?;
+            if let Some(t) = name.as_deref() {
+                if t.ends_with(".nextn.eh_proj.weight") || t == "nextn.eh_proj.weight" {
+                    out.has_eh_proj = true;
+                } else if t.ends_with(".nextn.enorm.weight") || t == "nextn.enorm.weight" {
+                    out.has_enorm = true;
+                } else if t.ends_with(".nextn.hnorm.weight") || t == "nextn.hnorm.weight" {
+                    out.has_hnorm = true;
+                }
+                if out.has_eh_proj && out.has_enorm && out.has_hnorm {
+                    break;
+                }
+            }
+        }
+        Some(out)
+    }
+
+    let Some(first) = parse_part(path, true) else {
+        return false;
+    };
+    if !matches!(first.arch.as_deref(), Some("qwen4exp" | "qwen4")) || first.nextn_layers <= 0 {
+        return false;
+    }
+    let (mut eh, mut en, mut hn) = (first.has_eh_proj, first.has_enorm, first.has_hnorm);
+    if eh && en && hn {
+        return true;
+    }
+    if let (Some(dir), Some(fname)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) {
+        for part in split_parts(fname).into_iter().skip(1) {
+            if let Some(p) = parse_part(&dir.join(part), false) {
+                eh |= p.has_eh_proj;
+                en |= p.has_enorm;
+                hn |= p.has_hnorm;
+                if eh && en && hn {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// llama-server options for SSD-offloaded / over-RAM models: keep weights memory-mapped, read sparse/engram
+/// tensors lazily on demand, skip private `CPU_REPACK` heap duplication, and cap prompt-cache / parallel slots.
+/// On unified-memory Snapdragon Adreno, keep `-ngl 0` so OpenCL does not allocate gigabytes of extra buffers on the same bus.
+fn ssd_offload_args(ram_mib: u64, accel: &hw::Accel, existing: &[String], extra: &[String]) -> Vec<String> {
+    let mut out = vec![];
+    let has = |names: &[&str]| {
+        existing.iter().chain(extra.iter()).any(|x| {
+            names.contains(&x.as_str()) || names.iter().any(|n| x.starts_with(&format!("{n}=")))
+        })
+    };
+    if !has(&["-lm", "--load-mode"]) {
+        out.extend(["--load-mode".to_string(), "mmap".to_string()]);
+    }
+    if !has(&["-lzm", "--lazy-mode"]) {
+        out.extend(["--lazy-mode".to_string(), "on".to_string()]);
+    }
+    if !has(&["--no-repack"]) {
+        out.push("--no-repack".to_string());
+    }
+    if !has(&["-np", "--parallel"]) {
+        out.extend(["-np".to_string(), "1".to_string()]);
+    }
+    if !has(&["-cram", "--cache-ram"]) {
+        let cram = if ram_mib <= 20_480 { 512 } else { (ram_mib / 8).clamp(512, 4096) };
+        out.extend(["--cache-ram".to_string(), cram.to_string()]);
+    }
+    if matches!(accel, hw::Accel::Adreno) && !has(&["-ngl", "--n-gpu-layers", "--gpu-layers"]) {
+        out.extend(["-ngl".to_string(), "0".to_string()]);
     }
     out
 }
@@ -2021,5 +2248,97 @@ mod fit_tests {
         assert_eq!(host_ot(&["a".into(), "b".into()]).as_deref(), Some("a=CPU,b=CPU"));
         assert_eq!(host_ot(&[]), None);
         assert_eq!(qwen4().mmproj.unwrap().file, "mmproj-F16.gguf");
+    }
+
+    #[test]
+    fn ssd_offload_args_respects_overrides_and_low_ram() {
+        let a = ssd_offload_args(16 * 1024, &hw::Accel::Adreno, &[], &[]);
+        assert_eq!(a, vec!["--load-mode", "mmap", "--lazy-mode", "on", "--no-repack", "-np", "1", "--cache-ram", "512", "-ngl", "0"]);
+        let b = ssd_offload_args(64 * 1024, &hw::Accel::Cpu, &["--cache-ram".into(), "4096".into()], &["--no-repack".into()]);
+        assert_eq!(b, vec!["--load-mode", "mmap", "--lazy-mode", "on", "-np", "1"]);
+        // Long context (>= 1M) with SSD offload keeps the bounded SSD cache allowance rather than long_ctx_args's 16 GiB cap
+        let c = launch_mem_args(1_048_576, 64 * 1024, &hw::Accel::Cpu, true, &[], &[]);
+        assert_eq!(c, vec!["--load-mode", "mmap", "--lazy-mode", "on", "--no-repack", "-np", "1", "--cache-ram", "4096"]);
+        let d = launch_mem_args(1_048_576, 64 * 1024, &hw::Accel::Cpu, false, &[], &[]);
+        assert_eq!(d, vec!["-np", "1", "--cache-ram", "16384"]);
+    }
+
+    #[test]
+    fn gguf_mtp_detection_checks_nextn_metadata() {
+        fn write_gguf(path: &Path, kvs: &[(&str, u32, &[u8])], tensors: &[&str]) {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"GGUF");
+            buf.extend_from_slice(&3u32.to_le_bytes());
+            buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+            buf.extend_from_slice(&(kvs.len() as u64).to_le_bytes());
+            for (k, ty, val) in kvs {
+                buf.extend_from_slice(&(k.len() as u64).to_le_bytes());
+                buf.extend_from_slice(k.as_bytes());
+                buf.extend_from_slice(&ty.to_le_bytes());
+                buf.extend_from_slice(val);
+            }
+            for t in tensors {
+                buf.extend_from_slice(&(t.len() as u64).to_le_bytes());
+                buf.extend_from_slice(t.as_bytes());
+                buf.extend_from_slice(&1u32.to_le_bytes());
+                buf.extend_from_slice(&4u64.to_le_bytes());
+                buf.extend_from_slice(&0u32.to_le_bytes());
+                buf.extend_from_slice(&0u64.to_le_bytes());
+            }
+            std::fs::write(path, buf).unwrap();
+        }
+        let dir = std::env::temp_dir().join(format!("tb-gguf-mtp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gstr = |s: &str| {
+            let mut v = (s.len() as u64).to_le_bytes().to_vec();
+            v.extend_from_slice(s.as_bytes());
+            v
+        };
+        let mut sarr = Vec::new();
+        sarr.extend_from_slice(&8u32.to_le_bytes());
+        sarr.extend_from_slice(&64u64.to_le_bytes());
+        for i in 0..64 {
+            sarr.extend_from_slice(&gstr(&format!("tok_{i}")));
+        }
+
+        // Complete Qwen4 model with string array + required NextN tensors -> enabled
+        let q4 = dir.join("qwen4.gguf");
+        write_gguf(
+            &q4,
+            &[("general.architecture", 8, &gstr("qwen4exp")), ("tokenizer.ggml.tokens", 9, &sarr), ("qwen4exp.nextn_predict_layers", 4, &1u32.to_le_bytes())],
+            &["blk.40.nextn.eh_proj.weight", "blk.40.nextn.enorm.weight", "blk.40.nextn.hnorm.weight"],
+        );
+        assert!(gguf_has_nextn_mtp(&q4));
+        assert_eq!(builtin_mtp_args(false, false, &q4, &[]), vec!["--spec-type", "ngram-mod,draft-mtp", "--spec-draft-n-max", "3"]);
+        // Vision projector or any external draft alias must suppress built-in draft-mtp
+        assert!(builtin_mtp_args(false, true, &q4, &[]).is_empty());
+        assert!(builtin_mtp_args(true, false, &q4, &[]).is_empty());
+        for flag in ["-mm", "--mmproj", "-mmu", "--mmproj-url", "-md", "--model-draft", "--spec-draft-model", "--spec-draft-hf", "-hfd", "-hfrd", "--hf-repo-draft"] {
+            assert!(builtin_mtp_args(false, false, &q4, &[flag.into(), "val".into()]).is_empty(), "{flag} must suppress built-in MTP");
+            assert!(builtin_mtp_args(false, false, &q4, &[format!("{flag}=val")]).is_empty(), "{flag}=val must suppress built-in MTP");
+        }
+
+        // Trunk-only Qwen4 retaining nextn_predict_layers without NextN tensors -> disabled
+        let trunk = dir.join("qwen4-trunk.gguf");
+        write_gguf(&trunk, &[("general.architecture", 8, &gstr("qwen4exp")), ("qwen4exp.nextn_predict_layers", 4, &1u32.to_le_bytes())], &["blk.0.attn_q.weight"]);
+        assert!(!gguf_has_nextn_mtp(&trunk));
+
+        // Split GGUF with NextN tensors on shard 2 -> detected across splits
+        let s1 = dir.join("split-00001-of-00002.gguf");
+        let s2 = dir.join("split-00002-of-00002.gguf");
+        write_gguf(&s1, &[("general.architecture", 8, &gstr("qwen4exp")), ("qwen4exp.nextn_predict_layers", 4, &1u32.to_le_bytes())], &["blk.0.attn_q.weight"]);
+        write_gguf(&s2, &[], &["blk.40.nextn.eh_proj.weight", "blk.40.nextn.enorm.weight", "blk.40.nextn.hnorm.weight"]);
+        assert!(gguf_has_nextn_mtp(&s1));
+
+        // Unsupported architecture (GLM4 / Gemma3n) -> disabled even with metadata/tensors
+        let glm4 = dir.join("glm4.gguf");
+        write_gguf(&glm4, &[("general.architecture", 8, &gstr("glm4")), ("glm4.nextn_predict_layers", 4, &1u32.to_le_bytes())], &["blk.40.nextn.eh_proj.weight", "blk.40.nextn.enorm.weight", "blk.40.nextn.hnorm.weight"]);
+        assert!(!gguf_has_nextn_mtp(&glm4));
+
+        let g3n = dir.join("gemma3n.gguf");
+        write_gguf(&g3n, &[("general.architecture", 8, &gstr("gemma3n")), ("gemma3n.block_count", 4, &30u32.to_le_bytes())], &[]);
+        assert!(!gguf_has_nextn_mtp(&g3n));
+        assert!(!gguf_has_nextn_mtp(&dir.join("missing.gguf")));
+        std::fs::remove_dir_all(dir).ok();
     }
 }
