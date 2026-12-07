@@ -901,16 +901,13 @@ pub async fn run(mut a: RunArgs) -> Result<()> {
                 args.extend(["-fa".into(), "on".into()]); // a quantized V cache needs flash attention
             }
         }
-        args.extend(long_ctx_args(ctx, h.ram_mib, &a.extra));
-        if ssd_stream {
-            args.extend(ssd_offload_args(h.ram_mib, &h.accel, &args, &a.extra));
-        }
         if let Some(d) = &kv_dir {
             args.extend(["--slot-save-path".into(), d.to_string_lossy().into()]);
             if ctx <= 262_144 && !given(&["-np", "--parallel"]) {
                 args.extend(["-np".into(), "1".into()]); // the saved cache is slot 0's
             }
         }
+        args.extend(launch_mem_args(ctx, h.ram_mib, &h.accel, ssd_stream, &args, &a.extra));
         if let Some(s) = m.stretch_at(ctx as u64).filter(|_| !given(&["--rope-scaling"])) {
             args.extend(llama_stretch_args(&s));
         }
@@ -1096,6 +1093,14 @@ fn past_ram_note(h: &hw::Hw, q: &Quant, gguf: &Path, ssd: bool, extra: &[String]
 /// `-ot` value that keeps the manifest's host tensors in system RAM ("pat1=CPU,pat2=CPU"); None when there are none.
 fn host_ot(patterns: &[String]) -> Option<String> {
     (!patterns.is_empty()).then(|| patterns.iter().map(|p| format!("{p}=CPU")).collect::<Vec<_>>().join(","))
+}
+
+fn launch_mem_args(ctx: u32, ram_mib: u64, accel: &hw::Accel, ssd_stream: bool, existing: &[String], extra: &[String]) -> Vec<String> {
+    if ssd_stream {
+        ssd_offload_args(ram_mib, accel, existing, extra)
+    } else {
+        long_ctx_args(ctx, ram_mib, extra)
+    }
 }
 
 /// llama-server options for a long context (> 256K), unless given after `--`: one slot (the whole context for one
@@ -2032,5 +2037,10 @@ mod fit_tests {
         assert_eq!(a, vec!["--load-mode", "mmap", "--lazy-mode", "on", "--no-repack", "-np", "1", "--cache-ram", "512", "-ngl", "0"]);
         let b = ssd_offload_args(64 * 1024, &hw::Accel::Cpu, &["--cache-ram".into(), "4096".into()], &["--no-repack".into()]);
         assert_eq!(b, vec!["--load-mode", "mmap", "--lazy-mode", "on", "-np", "1"]);
+        // Long context (>= 1M) with SSD offload keeps the bounded SSD cache allowance rather than long_ctx_args's 16 GiB cap
+        let c = launch_mem_args(1_048_576, 64 * 1024, &hw::Accel::Cpu, true, &[], &[]);
+        assert_eq!(c, vec!["--load-mode", "mmap", "--lazy-mode", "on", "--no-repack", "-np", "1", "--cache-ram", "4096"]);
+        let d = launch_mem_args(1_048_576, 64 * 1024, &hw::Accel::Cpu, false, &[], &[]);
+        assert_eq!(d, vec!["-np", "1", "--cache-ram", "16384"]);
     }
 }
